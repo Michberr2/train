@@ -1,0 +1,668 @@
+#!/Users/michaelberryii/train/training/.venv-mlx/bin/python
+"""Nalu $0.00 Free Kaggle Cloud GPU/TPU Orchestrator (30h/wk GPU + 20h/wk TPU v5e-8).
+
+Supports BOTH Kaggle CLI 2.x `~/.kaggle/access_token` (KGAT_ token) and legacy `~/.kaggle/kaggle.json`.
+Never writes credentials into any repo or staging file.
+
+Commands:
+  - `status`        : Check Kaggle auth, username, and recent kernels.
+  - `push-remedial` : Push a $0.00 FREE GPU kernel targeting Nalu's REAL measured weaknesses
+                      (strict instruction formatting, Python coding, exact math — zero eval leaks,
+                      100% deterministic verifier-gated!).
+  - `push-council`  : Push live Web+arXiv Qwen Frontier Council kernel onto FREE Kaggle GPU.
+  - `pull`          : Poll/download verified JSONL & reports straight into `training/local-data/`.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+TRAINING = HERE.parent
+COLAB_DIR = TRAINING / "assist" / "colab_gpu"
+STAGING = TRAINING / "runs" / "kaggle-staging"
+TOKENIZER = TRAINING / "assist" / "tokenizers" / "nalu-bpe-16k-v1" / "tokenizer.json"
+DEFAULT_SFT = TRAINING / "local-data" / "nalu-4pillars-v1" / "nalu-4pillars-replay-mix-sft.jsonl"
+DEFAULT_CKPT = TRAINING / "runs" / "nalu-pod-v5-pathb-rlvr-v1" / "checkpoint"
+KAGGLE_BIN = shutil.which("kaggle") or str(Path.home() / ".local" / "bin" / "kaggle")
+KAGGLE_PY = Path.home() / ".local" / "share" / "uv" / "tools" / "kaggle" / "bin" / "python"
+KAGGLE_JSON = Path.home() / ".kaggle" / "kaggle.json"
+KAGGLE_TOKEN = Path.home() / ".kaggle" / "access_token"
+
+
+def get_kaggle_username() -> str:
+    if not KAGGLE_JSON.is_file() and not KAGGLE_TOKEN.is_file():
+        raise SystemExit(
+            "[nalu-kaggle-gpu] No Kaggle credentials found (~/.kaggle/access_token or ~/.kaggle/kaggle.json).\n"
+            "Visit https://www.kaggle.com/settings -> API -> Create New Token ($0.00, no credit card)."
+        )
+    if KAGGLE_JSON.is_file():
+        try:
+            u = str(json.loads(KAGGLE_JSON.read_text(encoding="utf-8")).get("username") or "").strip()
+            if u:
+                return u
+        except Exception:
+            pass
+    if KAGGLE_PY.is_file():
+        out = subprocess.check_output(
+            [str(KAGGLE_PY), "-c", "import kaggle; kaggle.api.authenticate(); print(kaggle.api.get_config_value('username') or '')"],
+            text=True,
+        ).strip()
+        if out:
+            return out.splitlines()[-1].strip()
+    raise SystemExit("[nalu-kaggle-gpu] Could not resolve Kaggle username from credentials.")
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    print(f"kaggle binary: {KAGGLE_BIN}")
+    subprocess.run([KAGGLE_BIN, "--version"], check=False)
+    user = get_kaggle_username()
+    print(f"Authenticated Kaggle user: {user} ($0.00 free tier: 30h/wk GPU + 20h/wk TPU)")
+    subprocess.run([KAGGLE_BIN, "kernels", "list", "--user", user, "--page-size", "10"], check=False)
+    return 0
+
+
+REMEDIAL_KERNEL_CODE = r'''#!/usr/bin/env python3
+"""Nalu $0.00 Kaggle Free-GPU Remedial Distillation Factory (Zero Eval Contamination).
+
+Targets NaluPodV5-745M's exact measured weak categories from pathb-v5-public-suite-v1.json
+(strict instruction following, Python coding, exact multi-step math) using NOVEL, freshly
+designed problems verified deterministically in Python + exact-format checkers.
+"""
+import gc
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+subprocess.run([sys.executable, "-m", "pip", "install", "-q", "bitsandbytes", "accelerate", "safetensors"], check=True)
+
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+
+OUT_DIR = Path("/kaggle/working")
+SFT_PATH = OUT_DIR / "nalu-kaggle-remedial-sft.jsonl"
+REPORT_PATH = OUT_DIR / "kaggle_remedial_report.json"
+
+TASKS = [
+    # --- STRICT INSTRUCTION FOLLOWING (exact format, zero repetition/drift) ---
+    {
+        "id": "inst-reverse-upper-csv",
+        "category": "instruction",
+        "prompt": "Take the list [birch, maple, cedar, pine]. Reverse the order of the first three items only, convert them to UPPERCASE, and output ONLY a single comma-separated line with no extra text.",
+        "check_code": "ans = REPLY.strip().splitlines()[-1].strip()\nassert ans == 'CEDAR, MAPLE, BIRCH', f'got {ans!r}'",
+    },
+    {
+        "id": "inst-json-exact-keys",
+        "category": "instruction",
+        "prompt": "Return ONLY a valid JSON object (no markdown, no explanation) with exact keys 'status', 'count', and 'items' where status is 'ok', count is 3, and items is ['alpha', 'beta', 'gamma'].",
+        "check_code": "import json\nraw = REPLY.strip()\nif raw.startswith('```'): raw = raw.split('\\n',1)[1].rsplit('```',1)[0].strip()\nobj = json.loads(raw)\nassert obj == {'status': 'ok', 'count': 3, 'items': ['alpha', 'beta', 'gamma']}, f'got {obj}'",
+    },
+    {
+        "id": "inst-filter-sort-nums",
+        "category": "instruction",
+        "prompt": "From the numbers [42, 7, 19, 8, 31, 14, 5], keep ONLY the odd numbers, sort them descending, and reply with ONLY the space-separated integers on one line.",
+        "check_code": "ans = REPLY.strip().splitlines()[-1].strip()\nassert ans == '31 19 7 5', f'got {ans!r}'",
+    },
+    {
+        "id": "inst-extract-initials",
+        "category": "instruction",
+        "prompt": "Output ONLY the uppercase initials (no spaces, no punctuation) of the phrase: 'Local Neural Concept Architecture'.",
+        "check_code": "ans = REPLY.strip().splitlines()[-1].strip()\nassert ans == 'LNCA', f'got {ans!r}'",
+    },
+    {
+        "id": "inst-numbered-3-facts",
+        "category": "instruction",
+        "prompt": "Write exactly 3 numbered lines ('1. ...', '2. ...', '3. ...') stating 3 properties of orthogonal matrices. Each line must be at most 12 words. Output nothing else.",
+        "check_code": "lines = [l.strip() for l in REPLY.strip().splitlines() if l.strip()]\nassert len(lines) == 3, f'expected 3 lines got {len(lines)}'\nfor i, l in enumerate(lines, 1):\n    assert l.startswith(f'{i}. '), f'bad prefix: {l}'\n    assert len(l.split()) <= 14, f'too long: {l}'",
+    },
+    # --- EXECUTABLE PYTHON CODING (novel edge-case algorithmic tasks) ---
+    {
+        "id": "code-lru-cache",
+        "category": "coding",
+        "prompt": "Write a concise explanation (3 lines max) and a complete ```python ... ``` class `LRUCache(capacity)` supporting O(1) `get(key)` (returning -1 if absent) and `put(key, value)` using only Python stdlib.",
+        "python_tests": (
+            "c = LRUCache(2)\nc.put(1, 10); c.put(2, 20)\nassert c.get(1) == 10\nc.put(3, 30)\n"
+            "assert c.get(2) == -1 and c.get(3) == 30\nc.put(1, 11); c.put(4, 40)\nassert c.get(3) == -1 and c.get(1) == 11\n"
+        ),
+    },
+    {
+        "id": "code-topological-sort",
+        "category": "coding",
+        "prompt": "Write a concise explanation (3 lines max) and a complete ```python ... ``` function `topo_sort(n, edges)` returning a valid topological ordering of nodes `0..n-1` for directed edges `(u, v)` or raising `ValueError` if a cycle exists.",
+        "python_tests": (
+            "ord1 = topo_sort(4, [(0,1),(0,2),(1,3),(2,3)])\nassert set(ord1) == {0,1,2,3} and ord1.index(0) < ord1.index(1) < ord1.index(3) and ord1.index(2) < ord1.index(3)\n"
+            "try:\n    topo_sort(3, [(0,1),(1,2),(2,0)])\n    raise AssertionError('cycle missed')\nexcept ValueError:\n    pass\n"
+        ),
+    },
+    {
+        "id": "code-rle-roundtrip",
+        "category": "coding",
+        "prompt": "Write a concise explanation (3 lines max) and a complete ```python ... ``` pair `rle_encode(s)` and `rle_decode(s)` for uppercase ASCII strings (`'AAABBC' -> '3A2B1C'`), handling empty strings and counts >= 10 cleanly.",
+        "python_tests": (
+            "assert rle_encode('') == '' and rle_decode('') == ''\n"
+            "s = 'A'*12 + 'B' + 'C'*3\nenc = rle_encode(s)\nassert enc == '12A1B3C', enc\nassert rle_decode(enc) == s\n"
+        ),
+    },
+    {
+        "id": "code-eval-rpn",
+        "category": "coding",
+        "prompt": "Write a concise explanation (3 lines max) and a complete ```python ... ``` function `eval_rpn(tokens)` evaluating Reverse Polish Notation with `+`, `-`, `*`, `/` where integer division truncates toward zero (e.g. `-7 / 3 -> -2`).",
+        "python_tests": (
+            "assert eval_rpn(['2','1','+','3','*']) == 9\n"
+            "assert eval_rpn(['-7','3','/']) == -2\n"
+            "assert eval_rpn(['10','6','9','3','+','-11','*','/','*','17','+','5','+']) == 22\n"
+        ),
+    },
+    {
+        "id": "code-binary-search-bounds",
+        "category": "coding",
+        "prompt": "Write a concise explanation (3 lines max) and a complete ```python ... ``` function `search_range(nums, target)` returning `[first_idx, last_idx]` in O(log n) time (or `[-1, -1]` if absent), without using `bisect`.",
+        "python_tests": (
+            "assert search_range([5,7,7,8,8,10], 8) == [3, 4]\n"
+            "assert search_range([5,7,7,8,8,10], 6) == [-1, -1]\n"
+            "assert search_range([], 0) == [-1, -1]\n"
+            "assert search_range([2,2,2], 2) == [0, 2]\n"
+        ),
+    },
+    {
+        "id": "code-matrix-transpose-mul",
+        "category": "coding",
+        "prompt": "Write a concise explanation (3 lines max) and a complete pure-Python ```python ... ``` function `matmul(A, B)` multiplying 2D lists `A` (`m x k`) and `B` (`k x n`), raising `ValueError` on incompatible shapes.",
+        "python_tests": (
+            "assert matmul([[1,2,3],[4,5,6]], [[7,8],[9,10],[11,12]]) == [[58,64],[139,154]]\n"
+            "try:\n    matmul([[1,2]], [[1,2]])\n    raise AssertionError('shape mismatch missed')\nexcept ValueError:\n    pass\n"
+        ),
+    },
+    # --- EXACT MULTI-STEP MATH (verified by Python calculation + exact final answer) ---
+    {
+        "id": "math-crt-system",
+        "category": "math",
+        "prompt": "Find the smallest positive integer x satisfying x ≡ 2 (mod 3), x ≡ 3 (mod 5), and x ≡ 2 (mod 7). Show clear steps, include a ```python ... ``` check, and end with `FINAL_ANSWER: <integer>`.",
+        "expected_final": "23",
+    },
+    {
+        "id": "math-compound-growth-exact",
+        "category": "math",
+        "prompt": "A batch pipeline processes 1200 tokens/sec in hour 1, and each subsequent hour throughput increases by 25% over the previous hour due to warmup. How many total tokens are processed in the first 3 hours? Show steps, include a ```python ... ``` check, and end with `FINAL_ANSWER: <integer>`.",
+        "expected_final": "16470000",
+    },
+    {
+        "id": "math-probability-two-dice",
+        "category": "math",
+        "prompt": "Two fair 6-sided dice are rolled. Given that the sum is strictly greater than 8, what is the exact reduced fraction probability that at least one die shows a 6? Show steps, include a ```python ... ``` check using `fractions.Fraction`, and end with `FINAL_ANSWER: <p/q>`.",
+        "expected_final": "7/10",
+    },
+    {
+        "id": "math-eigen-trace-det",
+        "category": "math",
+        "prompt": "A 2x2 matrix has trace 11 and determinant 28. Find the sum of the squares of its eigenvalues (λ1^2 + λ2^2). Show steps, include a ```python ... ``` check, and end with `FINAL_ANSWER: <integer>`.",
+        "expected_final": "65",
+    },
+    {
+        "id": "math-combinatorics-committee",
+        "category": "math",
+        "prompt": "From 6 engineers and 4 physicists, how many 4-person committees contain at least 2 engineers and at least 1 physicist? Show steps, include a ```python ... ``` check, and end with `FINAL_ANSWER: <integer>`.",
+        "expected_final": "170",
+    },
+    {
+        "id": "math-series-sum-exact",
+        "category": "math",
+        "prompt": "Compute the exact integer value of sum_{k=1}^{20} (3k^2 - 2k + 1). Show steps using closed-form formulas, include a ```python ... ``` check, and end with `FINAL_ANSWER: <integer>`.",
+        "expected_final": "8210",
+    },
+]
+
+
+def extract_py(text: str):
+    m = re.findall(r"```(?:python|py)\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    return m[0] if m else None
+
+
+def verify_task(task: dict, reply: str) -> tuple[bool, str]:
+    if "check_code" in task:
+        ns = {"REPLY": reply}
+        try:
+            exec(task["check_code"], ns)
+            return True, "exact format PASS"
+        except Exception as e:
+            return False, f"format check failed: {e}"
+
+    code = extract_py(reply)
+    if not code:
+        return False, "missing ```python``` block"
+
+    full = code
+    if "python_tests" in task:
+        full += "\n\n" + task["python_tests"]
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
+        tf.write(full)
+        tpath = tf.name
+    try:
+        p = subprocess.run([sys.executable, "-B", tpath], capture_output=True, text=True, timeout=15)
+        if p.returncode != 0:
+            return False, f"python rc={p.returncode}: {(p.stderr or p.stdout)[-300:]}"
+    finally:
+        try:
+            os.unlink(tpath)
+        except OSError:
+            pass
+
+    if "expected_final" in task:
+        m = re.search(r"FINAL_ANSWER:\s*([^\s\n]+)", reply)
+        got = m.group(1).strip().rstrip(".") if m else ""
+        if got != task["expected_final"]:
+            return False, f"FINAL_ANSWER mismatch: got={got!r}, expected={task['expected_final']!r}"
+    return True, "PASS (verified)"
+
+
+def main():
+    gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
+    n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    cc = torch.cuda.get_device_capability(0)[0] if torch.cuda.is_available() else 0
+    dtype = torch.bfloat16 if cc >= 8 else torch.float16
+    print(f"[kaggle-remedial] Hardware: {n_gpus}x {gpu_name} | cc={cc} | dtype={dtype}", flush=True)
+
+    model_id = "Qwen/Qwen2.5-7B-Instruct"
+    print(f"[kaggle-remedial] Loading {model_id} (4-bit NF4, {dtype})...", flush=True)
+    tok = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_id,
+        device_map="auto",
+        quantization_config=BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=dtype),
+        trust_remote_code=True,
+    )
+
+    def ask(sys_p: str, user_p: str, max_tok: int = 700) -> str:
+        text = tok.apply_chat_template(
+            [{"role": "system", "content": sys_p}, {"role": "user", "content": user_p}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        inp = tok([text], return_tensors="pt").to(model.device)
+        with torch.no_grad():
+            out = model.generate(**inp, max_new_tokens=max_tok, temperature=0.2, top_p=0.9, do_sample=True, pad_token_id=tok.eos_token_id)
+        return tok.decode(out[0][inp["input_ids"].shape[1]:], skip_special_tokens=True).strip()
+
+    passed = 0
+    audit = []
+    for idx, t in enumerate(TASKS, 1):
+        t0 = time.time()
+        sys_p = (
+            "Follow output formatting instructions with 100% precision. Zero extra filler."
+            if t["category"] == "instruction"
+            else "Be concise and mathematically exact. Always include a clean runnable ```python ... ``` verification block using stdlib only."
+        )
+        ans = ask(sys_p, t["prompt"], max_tok=250 if t["category"] == "instruction" else 750)
+        ok, detail = verify_task(t, ans)
+        if not ok:
+            ans2 = ask(sys_p, f"{t['prompt']}\n\nYour previous output failed verification: {detail}\nReturn the exact corrected answer only.", max_tok=750)
+            ok2, detail2 = verify_task(t, ans2)
+            if ok2:
+                ans, ok, detail = ans2, ok2, f"self-repaired: {detail2}"
+        dt = round(time.time() - t0, 1)
+        print(f"[{idx}/{len(TASKS)}] {t['id']} ({t['category']}) -> ok={ok} ({detail}) in {dt}s", flush=True)
+        audit.append({"id": t["id"], "category": t["category"], "passed": ok, "detail": detail, "elapsedSec": dt})
+        if ok:
+            passed += 1
+            with SFT_PATH.open("a", encoding="utf-8") as sf:
+                sf.write(json.dumps({"messages": [{"role": "user", "content": t["prompt"]}, {"role": "assistant", "content": ans}]}) + "\n")
+
+    REPORT_PATH.write_text(
+        json.dumps(
+            {
+                "utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "hardware": f"{n_gpus}x {gpu_name}",
+                "teacher": model_id,
+                "passed": passed,
+                "total": len(TASKS),
+                "audit": audit,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    print(f"\n[kaggle-remedial] COMPLETE: {passed}/{len(TASKS)} verified -> {SFT_PATH}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def cmd_push_remedial(args: argparse.Namespace) -> int:
+    user = get_kaggle_username()
+    slug = args.slug
+    work = STAGING / slug
+    work.mkdir(parents=True, exist_ok=True)
+    src = (COLAB_DIR / "cloud_remedial_distiller.py").read_text(encoding="utf-8")
+    src = src.replace("from __future__ import annotations\n", "")
+    marker = 'if __name__ == "__main__":\n    raise SystemExit(main())'
+    src = src.replace(marker, "")
+    runner = work / "run_nalu_kaggle_remedial.py"
+    bootstrap = (
+        "from __future__ import annotations\n"
+        "import subprocess, sys\n"
+        "try:\n"
+        "    import torch\n"
+        "    cc = torch.cuda.get_device_capability(0)[0] if torch.cuda.is_available() else 0\n"
+        "    print(f'[kaggle-bootstrap] cuda={torch.cuda.is_available()} count={torch.cuda.device_count()} cc={cc}', flush=True)\n"
+        "    if cc >= 7:\n"
+        "        subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'bitsandbytes', 'accelerate', 'safetensors'], check=False)\n"
+        "    else:\n"
+        "        subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'accelerate', 'safetensors'], check=False)\n"
+        "except Exception as _e:\n"
+        "    print(f'[kaggle-bootstrap] warn: {_e}', flush=True)\n\n"
+    )
+    tail = (
+        "\nif __name__ == '__main__':\n"
+        f"    raise SystemExit(main(['--out-dir', '/kaggle/working', '--batch', {args.batch!r}, '--model-id', {args.model_id!r}, "
+        "'--sft-name', 'nalu-kaggle-remedial-sft.jsonl', '--report-name', 'kaggle_remedial_report.json']))\n"
+    )
+    runner.write_text(bootstrap + src + tail, encoding="utf-8")
+    import py_compile
+    py_compile.compile(str(runner), doraise=True)
+    meta = {
+        "id": f"{user}/{slug}",
+        "title": slug,
+        "code_file": runner.name,
+        "language": "python",
+        "kernel_type": "script",
+        "is_private": True,
+        "enable_gpu": True,
+        "enable_tpu": False,
+        "enable_internet": True,
+        "dataset_sources": [],
+        "competition_sources": [],
+        "kernel_sources": [],
+    }
+    (work / "kernel-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    print(f"[nalu-kaggle-gpu] Pushing $0.00 FREE Kaggle GPU remedial kernel ({args.batch}, model={args.model_id}) -> {user}/{slug} ...", flush=True)
+    subprocess.run([KAGGLE_BIN, "kernels", "push", "-p", str(work)], check=True)
+    print(f"[nalu-kaggle-gpu] Status: {KAGGLE_BIN} kernels status {user}/{slug}", flush=True)
+    print(f"[nalu-kaggle-gpu] Pull  : training/cli/nalu-kaggle-gpu pull --slug {slug}", flush=True)
+    return 0
+
+
+def cmd_push_council(args: argparse.Namespace) -> int:
+    user = get_kaggle_username()
+    slug = args.slug
+    work = STAGING / slug
+    work.mkdir(parents=True, exist_ok=True)
+
+    council_src = (COLAB_DIR / "colab_teacher_council.py").read_text(encoding="utf-8")
+    council_src = council_src.replace("from __future__ import annotations\n", "")
+    marker = 'if __name__ == "__main__":\n    raise SystemExit(main())'
+    council_src = council_src.replace(marker, "")
+    runner = work / "run_nalu_kaggle_council.py"
+    runner.write_text(
+        "from __future__ import annotations\n"
+        "import subprocess, sys\n"
+        "subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'bitsandbytes', 'accelerate', 'safetensors'], check=False)\n"
+        + council_src
+        + f"\nif __name__ == '__main__':\n    raise SystemExit(main(['--mode', 'council', '--out-dir', '/kaggle/working', '--max-tokens', '{args.max_tokens}']))\n",
+        encoding="utf-8",
+    )
+    import py_compile
+    py_compile.compile(str(runner), doraise=True)
+    meta = {
+        "id": f"{user}/{slug}",
+        "title": slug,
+        "code_file": runner.name,
+        "language": "python",
+        "kernel_type": "script",
+        "is_private": True,
+        "enable_gpu": True,
+        "enable_tpu": False,
+        "enable_internet": True,
+        "dataset_sources": [],
+        "competition_sources": [],
+        "kernel_sources": [],
+    }
+    (work / "kernel-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    print(f"[nalu-kaggle-gpu] Pushing $0.00 FREE GPU council kernel -> {user}/{slug} ...", flush=True)
+    subprocess.run([KAGGLE_BIN, "kernels", "push", "-p", str(work)], check=True)
+    return 0
+
+
+def cmd_sync_dataset(args: argparse.Namespace) -> int:
+    """Create or update a strictly PRIVATE Kaggle Dataset holding Nalu checkpoint + tokenizer + SFT pack."""
+    user = get_kaggle_username()
+    ds_slug = args.dataset_slug
+    stage = STAGING / f"ds-{ds_slug}"
+    if stage.exists():
+        shutil.rmtree(stage)
+    stage.mkdir(parents=True, exist_ok=True)
+
+    ckpt = Path(args.init_ckpt).resolve()
+    sft = Path(args.sft_jsonl).resolve()
+    if not (ckpt / "weights.safetensors").is_file() or not (ckpt / "manifest.json").is_file():
+        raise SystemExit(f"[nalu-kaggle-gpu] Checkpoint missing weights.safetensors or manifest.json in {ckpt}")
+    if not sft.is_file():
+        raise SystemExit(f"[nalu-kaggle-gpu] Missing SFT jsonl: {sft}")
+
+    # Hardlink (zero extra disk copy!) when same filesystem, else copy
+    for src, name in [
+        (ckpt / "weights.safetensors", "weights.safetensors"),
+        (ckpt / "manifest.json", "manifest.json"),
+        (TOKENIZER, "tokenizer.json"),
+        (sft, "sft.jsonl"),
+    ]:
+        dst = stage / name
+        try:
+            dst.hardlink_to(src)
+        except OSError:
+            shutil.copy2(src, dst)
+
+    meta = {
+        "title": ds_slug,
+        "id": f"{user}/{ds_slug}",
+        "licenses": [{"name": "other"}],
+    }
+    (stage / "dataset-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    # Check if dataset already exists; ALWAYS private (never pass -u / --public!)
+    chk = subprocess.run([KAGGLE_BIN, "datasets", "status", f"{user}/{ds_slug}"], capture_output=True, text=True)
+    if chk.returncode == 0 and ("ready" in (chk.stdout + chk.stderr).lower() or "pending" in (chk.stdout + chk.stderr).lower()):
+        print(f"[nalu-kaggle-gpu] Updating existing PRIVATE Kaggle dataset {user}/{ds_slug} ...", flush=True)
+        subprocess.run([KAGGLE_BIN, "datasets", "version", "-p", str(stage), "-m", args.message, "-r", "tar"], check=True)
+    else:
+        print(f"[nalu-kaggle-gpu] Creating PRIVATE Kaggle dataset {user}/{ds_slug} (strictly private, zero -u flag) ...", flush=True)
+        subprocess.run([KAGGLE_BIN, "datasets", "create", "-p", str(stage), "-r", "tar"], check=True)
+    print(f"[nalu-kaggle-gpu] PRIVATE dataset synced -> {user}/{ds_slug}", flush=True)
+    return 0
+
+
+def cmd_push_train_sft(args: argparse.Namespace) -> int:
+    """Push $0.00 FREE PRIVATE Kaggle GPU kernel to train NaluPodV5/V6 natively in CUDA (MLX safetensors compatible)."""
+    user = get_kaggle_username()
+    slug = args.slug
+    ds_slug = args.dataset_slug
+    if args.sync_dataset:
+        cmd_sync_dataset(args)
+
+    work = STAGING / slug
+    work.mkdir(parents=True, exist_ok=True)
+    src = (COLAB_DIR / "nalu_pod_v5_cuda.py").read_text(encoding="utf-8")
+    src = src.replace("from __future__ import annotations\n", "")
+    marker = 'if __name__ == "__main__":\n    raise SystemExit(main())'
+    src = src.replace(marker, "")
+
+    bootstrap = (
+        "from __future__ import annotations\n"
+        "import hashlib, json, pathlib, subprocess, sys\n"
+        "try:\n"
+        "    import torch\n"
+        "    cc = torch.cuda.get_device_capability(0)[0] if torch.cuda.is_available() else 0\n"
+        "    n_g = torch.cuda.device_count() if torch.cuda.is_available() else 0\n"
+        "    print(f'[kaggle-train-bootstrap] cuda={torch.cuda.is_available()} gpus={n_g} cc={cc}', flush=True)\n"
+        "    if cc >= 7:\n"
+        "        subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'bitsandbytes', 'safetensors', 'tokenizers'], check=False)\n"
+        "    else:\n"
+        "        subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'safetensors', 'tokenizers'], check=False)\n"
+        "except Exception as _e:\n"
+        "    print(f'[kaggle-train-bootstrap] warn: {_e}', flush=True)\n\n"
+    )
+    tail = f"""
+if __name__ == '__main__':
+    in_dir = pathlib.Path('/kaggle/input/{ds_slug}')
+    if not in_dir.exists():
+        # Kaggle mounts nested path /kaggle/input/datasets/<user>/<slug> on newer workers
+        alt = pathlib.Path('/kaggle/input/datasets/{user}/{ds_slug}')
+        if alt.exists():
+            in_dir = alt
+    print(f'[kaggle-train] Input dataset dir: {{in_dir}} -> {{[p.name for p in in_dir.iterdir()]}}', flush=True)
+    # Merge base SFT pack with any attached kernel_sources JSONL rows (deduplicated)
+    merged = pathlib.Path('/kaggle/working/merged_sft.jsonl')
+    seen = set()
+    rows = []
+    cand_files = [in_dir / 'sft.jsonl']
+    for extra in sorted(pathlib.Path('/kaggle/input').rglob('*.jsonl')):
+        if extra != in_dir / 'sft.jsonl':
+            cand_files.append(extra)
+    for cf in cand_files:
+        if not cf.is_file():
+            continue
+        for ln in cf.read_text(encoding='utf-8').splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except Exception:
+                continue
+            msgs = obj.get('messages')
+            if not isinstance(msgs, list) or len(msgs) < 2:
+                continue
+            sig = hashlib.sha1(json.dumps(msgs, sort_keys=True).encode('utf-8')).hexdigest()
+            if sig not in seen:
+                seen.add(sig)
+                rows.append(json.dumps({{'messages': msgs}}))
+    merged.write_text('\\n'.join(rows) + '\\n', encoding='utf-8')
+    print(f'[kaggle-train] Merged {{len(rows)}} unique verified SFT rows from {{len(cand_files)}} source(s)', flush=True)
+    argv = [
+        'train-sft',
+        '--scale', {args.scale!r},
+        '--sft-jsonl', str(merged),
+        '--tokenizer', str(in_dir / 'tokenizer.json'),
+        '--out-dir', '/kaggle/working',
+        '--steps', '{args.steps}',
+        '--batch-size', '{args.batch_size}',
+        '--grad-accum', '{args.grad_accum}',
+        '--block', '{args.block}',
+        '--lr', '{args.lr}',
+        '--loops', '{args.loops}',
+        '--grad-checkpoint',
+        '--optim8bit',
+        '--save-bf16',
+    ]
+    if {bool(args.use_init_ckpt)!r} and (in_dir / 'weights.safetensors').is_file():
+        argv.extend(['--init-ckpt', str(in_dir)])
+    raise SystemExit(main(argv))
+"""
+    runner = work / "run_nalu_kaggle_train_sft.py"
+    runner.write_text(bootstrap + src + tail, encoding="utf-8")
+    import py_compile
+    py_compile.compile(str(runner), doraise=True)
+
+    kernel_sources = [f"{user}/{ks}" if "/" not in ks else ks for ks in (args.kernel_source or [])]
+    meta = {
+        "id": f"{user}/{slug}",
+        "title": slug,
+        "code_file": runner.name,
+        "language": "python",
+        "kernel_type": "script",
+        "is_private": True,
+        "enable_gpu": True,
+        "enable_tpu": False,
+        "enable_internet": True,
+        "dataset_sources": [f"{user}/{ds_slug}"],
+        "competition_sources": [],
+        "kernel_sources": kernel_sources,
+    }
+    (work / "kernel-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    print(f"[nalu-kaggle-gpu] Pushing $0.00 FREE PRIVATE Kaggle GPU training kernel ({args.scale}, steps={args.steps}) -> {user}/{slug} ...", flush=True)
+    subprocess.run([KAGGLE_BIN, "kernels", "push", "-p", str(work)], check=True)
+    print(f"[nalu-kaggle-gpu] Status: {KAGGLE_BIN} kernels status {user}/{slug}", flush=True)
+    print(f"[nalu-kaggle-gpu] Pull  : training/cli/nalu-kaggle-gpu pull --slug {slug} --out-dir training/runs/{slug}", flush=True)
+    return 0
+
+
+def cmd_pull(args: argparse.Namespace) -> int:
+    user = get_kaggle_username()
+    out = Path(args.out_dir).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    subprocess.run([KAGGLE_BIN, "kernels", "status", f"{user}/{args.slug}"], check=False)
+    subprocess.run([KAGGLE_BIN, "kernels", "output", f"{user}/{args.slug}", "-p", str(out)], check=True)
+    print(f"[nalu-kaggle-gpu] Downloaded Kaggle GPU outputs -> {out}", flush=True)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Nalu $0.00 Free Kaggle GPU/TPU Orchestrator (30h/wk GPU + 20h/wk TPU)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status", help="Check Kaggle CLI auth and recent kernels")
+
+    p_r = sub.add_parser("push-remedial", help="Push $0 FREE Kaggle GPU kernel targeting Nalu's coding/math/instruction/CAD gaps")
+    p_r.add_argument("--slug", default="nalu-rsi-remedial-v1")
+    p_r.add_argument("--batch", default="all", choices=["v1", "v2", "all"])
+    p_r.add_argument("--model-id", default="auto", help="auto (14B on T4/Dual-T4, 3B FP16 on P100) or explicit HF repo")
+
+    p_c = sub.add_parser("push-council", help="Push Qwen/Gemma Live Web+arXiv Council to FREE Kaggle GPU")
+    p_c.add_argument("--slug", default="nalu-frontier-council-v1")
+    p_c.add_argument("--max-tokens", type=int, default=1100)
+
+    p_d = sub.add_parser("sync-dataset", help="Upload/update PRIVATE Kaggle Dataset with Nalu checkpoint + tokenizer + SFT pack")
+    p_d.add_argument("--dataset-slug", default="nalu-pod-v5-private-ckpt")
+    p_d.add_argument("--init-ckpt", default=str(DEFAULT_CKPT))
+    p_d.add_argument("--sft-jsonl", default=str(DEFAULT_SFT))
+    p_d.add_argument("--message", default="Sync NaluPodV5 private checkpoint and verified SFT pack")
+
+    p_t = sub.add_parser("push-train-sft", help="Push $0 FREE PRIVATE Kaggle GPU kernel to train NaluPodV5/V6 natively in CUDA")
+    p_t.add_argument("--slug", default="nalu-pod-v5-kaggle-sft-v1")
+    p_t.add_argument("--dataset-slug", default="nalu-pod-v5-private-ckpt")
+    p_t.add_argument("--sync-dataset", action="store_true", help="Upload/update private dataset before pushing kernel")
+    p_t.add_argument("--init-ckpt", default=str(DEFAULT_CKPT))
+    p_t.add_argument("--sft-jsonl", default=str(DEFAULT_SFT))
+    p_t.add_argument("--message", default="Sync NaluPodV5 private checkpoint and verified SFT pack")
+    p_t.add_argument("--kernel-source", action="append", default=[], help="Attach private Kaggle kernel output(s) to auto-merge JSONL")
+    p_t.add_argument("--scale", default="745m", choices=["745m", "1.7b", "3b", "7b"])
+    p_t.add_argument("--no-init-ckpt", dest="use_init_ckpt", action="store_false", default=True)
+    p_t.add_argument("--steps", type=int, default=160)
+    p_t.add_argument("--batch-size", type=int, default=1)
+    p_t.add_argument("--grad-accum", type=int, default=4)
+    p_t.add_argument("--block", type=int, default=1024)
+    p_t.add_argument("--lr", type=float, default=1.2e-5)
+    p_t.add_argument("--loops", type=int, default=6)
+
+    p_p = sub.add_parser("pull", help="Download verified outputs from Kaggle GPU kernel")
+    p_p.add_argument("--slug", default="nalu-rsi-remedial-v1")
+    p_p.add_argument("--out-dir", default=str(TRAINING / "local-data" / "nalu-4pillars-v1"))
+
+    args = ap.parse_args(argv)
+    if args.cmd == "status":
+        return cmd_status(args)
+    if args.cmd == "push-remedial":
+        return cmd_push_remedial(args)
+    if args.cmd == "push-council":
+        return cmd_push_council(args)
+    if args.cmd == "sync-dataset":
+        return cmd_sync_dataset(args)
+    if args.cmd == "push-train-sft":
+        return cmd_push_train_sft(args)
+    if args.cmd == "pull":
+        return cmd_pull(args)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

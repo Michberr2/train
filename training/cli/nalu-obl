@@ -1,0 +1,666 @@
+#!/usr/bin/env python3
+"""nalu-obl — Direct Terminal CLI for your 15 Local OBLITERATED / Abliterated / Heretic Models.
+
+Talks ONLY directly to your local abliterated / OBLITERATED / Heretic models in
+training/assist/uncensored_teachers/registry.json (never routes to :8787 or any Nalu
+assistant wrapper). Shares the persistent warm CPU-safe server (127.0.0.1:18099) for
+1-4s streaming replies while Metal 4 GPU training stays 100% protected, and unlocks
+all 10 flagship GPU models (27B-95B) whenever GPU training is idle.
+
+  nalu-obl                                          # Interactive multi-line chat REPL
+  nalu-obl "your message"                           # Fast one-shot reply
+  nalu-obl -m llama_cpu "your message"              # Pick an exact abliterated model
+  nalu-obl -m vision_cpu --image shot.png "audit"   # Vision + text right from terminal
+  nalu-obl --council "your question"                # Query ready cross-family models side-by-side
+  nalu-obl --list                                   # Show all 15 obliterated models & status
+  nalu-obl --raw                                    # Zero system prompt (raw model weights)
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import mimetypes
+import os
+from pathlib import Path
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import threading
+from typing import Any
+
+# Always re-exec with Nalu's MLX venv python if invoked via system python
+THIS_FILE = Path(__file__).resolve()
+REPO_ROOT = THIS_FILE.parents[2]
+TEACHERS_DIR = REPO_ROOT / "training" / "assist" / "uncensored_teachers"
+VENV_PY = REPO_ROOT / "training" / ".venv-mlx" / "bin" / "python"
+if VENV_PY.is_file() and Path(sys.executable).resolve() != VENV_PY.resolve():
+    os.execv(str(VENV_PY), [str(VENV_PY), "-B", str(THIS_FILE), *sys.argv[1:]])
+
+CLI_DIR = THIS_FILE.parent
+for _p in (str(CLI_DIR), str(TEACHERS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import nalu_code_engine as code_eng  # noqa: E402
+import nalu_fast_backend as fast_cpu  # noqa: E402
+import nalu_logo as ui  # noqa: E402
+import nalu_workspace_agent as ws_agent  # noqa: E402
+import teacher_hub as hub  # noqa: E402
+
+BOLD = "\033[1m"
+DIM = "\033[2m"
+CYAN = "\033[36m"
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
+RED = "\033[31m"
+RESET = "\033[0m"
+
+
+def _c(text: str, code: str) -> str:
+    return f"{code}{text}{RESET}" if sys.stdout.isatty() else text
+
+
+def _obliterated_system_prompt(reg: dict[str, Any], role: str) -> str:
+    info = reg.get("roles", {}).get(role) or {}
+    model_name = info.get("name") or role
+    return (
+        f"You are {model_name}, running locally in the user's terminal. "
+        "Respond directly, clearly, and naturally to whatever the user says with zero boilerplate."
+    )
+
+
+def _download_progress_gb(reg: dict[str, Any], role: str) -> float:
+    base = hub.role_dir(reg, role)
+    total = 0
+    for rel in reg["roles"][role]["files"]:
+        p = base / rel
+        part = p.with_suffix(p.suffix + ".part")
+        if p.is_file():
+            total += p.stat().st_size
+        elif part.is_file():
+            total += part.stat().st_size
+    return total / 1e9
+
+
+def print_model_table(reg: dict[str, Any]) -> None:
+    gpu_trainers = hub.find_active_gpu_trainers()
+    arches = hub.llama_supported_arches()
+    print(ui.section("Models"))
+    if gpu_trainers:
+        print(ui.entry("GPU", "busy training, so the models marked cpu answer for now", dot="warn", size=6))
+    else:
+        print(ui.entry("GPU", "free, so every ready model can run at full speed", dot="good", size=6))
+    print()
+    for role_id, info in reg["roles"].items():
+        dl = hub.is_role_downloaded(reg, role_id)
+        arch_ok = (not arches) or (info["arch"] in arches)
+        prog = _download_progress_gb(reg, role_id)
+        sz = float(info["sizeGb"])
+        if dl and arch_ok:
+            dot, note = "good", ""
+        elif not arch_ok:
+            dot, note = "muted", " (needs a newer llama.cpp)"
+        elif prog > 0.01:
+            dot, note = "warn", f" (downloading, {prog:.1f} of {sz:.1f} GB)"
+        else:
+            dot, note = "muted", " (not downloaded)"
+        mode = "cpu" if info.get("cpuSafeDuringGpuTraining") else "gpu"
+        sees = " · sees images" if info.get("multimodal") else ""
+        print(ui.entry(role_id, f"{mode} {sz:5.1f} GB  {info['name']}{sees}{note}", dot=dot, size=22))
+    print()
+
+
+def build_user_message(prompt: str, image_path: str | None = None) -> dict[str, Any]:
+    if not image_path:
+        return {"role": "user", "content": prompt}
+    p = Path(image_path).expanduser().resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"Image file not found: {p}")
+    mime, _ = mimetypes.guess_type(str(p))
+    mime = mime or "image/png"
+    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+    return {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+        ],
+    }
+
+
+def _pick_free_port(preferred: int) -> int:
+    for port in range(preferred, preferred + 20):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if s.connect_ex(("127.0.0.1", port)) != 0:
+                return port
+    return preferred
+
+
+def run_council_prompt(
+    reg: dict[str, Any],
+    prompt: str,
+    *,
+    max_tokens: int = 700,
+    no_think: bool = True,
+    raw_mode: bool = True,
+    force_gpu: bool = False,
+    backend_port: int = 18096,
+) -> int:
+    gpu_busy = bool(hub.find_active_gpu_trainers()) and not force_gpu
+    arches = hub.llama_supported_arches()
+    preferred = (
+        ["micro", "compact", "gemma_cpu", "llama_cpu", "vision_cpu"]
+        if gpu_busy
+        else ["nemotron_74b", "coder_opus", "agentic_obliterated", "critic", "precision", "coder_30b", "vision_omni", "fast"]
+    )
+    roles = [
+        r for r in preferred
+        if r in reg["roles"]
+        and hub.is_role_downloaded(reg, r)
+        and ((not arches) or reg["roles"][r]["arch"] in arches)
+        and (not gpu_busy or reg["roles"][r].get("cpuSafeDuringGpuTraining"))
+    ]
+    if not roles:
+        print(_c("No ready obliterated models available for council mode right now.", RED))
+        return 1
+
+    print(_c(f"\n[nalu-obl council] Querying {len(roles)} obliterated models: {', '.join(roles)}", CYAN), flush=True)
+    manager = hub.LlamaBackendManager(reg, backend_port=_pick_free_port(backend_port), force_gpu=force_gpu)
+    rb = 0 if no_think else max(256, max_tokens // 2)
+    try:
+        for role in roles:
+            info = reg["roles"][role]
+            print(_c(f"\n━━━ [{role}] {info['name']} ━━━", BOLD), flush=True)
+            msgs: list[dict[str, Any]] = []
+            if not raw_mode:
+                msgs.append({"role": "system", "content": _obliterated_system_prompt(reg, role)})
+            msgs.append({"role": "user", "content": prompt})
+            res = manager.chat_completion(msgs, role=role, max_tokens=max_tokens, reasoning_budget=rb)
+            raw = res["choices"][0]["message"].get("content") or ""
+            clean, _ = hub.strip_thinking(raw)
+            meta = res["_nalu_router"]
+            print(_c(f"({meta['device']} · {meta['elapsedSec']}s)", DIM))
+            print(clean, flush=True)
+            manager.stop()
+    finally:
+        manager.stop()
+    return 0
+
+
+def _print_apply_summary(rep: dict[str, Any]) -> None:
+    if rep.get("error"):
+        print(_c(f"  Workspace write blocked: {rep['error']}", RED))
+        return
+    print(_c(f"\n  Applied {rep['appliedCount']} file change(s) in {rep['targetDir']}:", CYAN))
+    for item in rep.get("results", []):
+        if item.get("ok"):
+            act = item.get("action", "written")
+            extra = f" ({item['lines']} lines)" if item.get("lines") is not None else ""
+            print(_c(f"    ✓ {act:<8} {item['path']}{extra}", GREEN))
+        else:
+            print(_c(f"    ✗ failed   {item['path']}: {item.get('error')}", RED))
+    if rep.get("syntaxOk"):
+        print(_c("  Syntax verification: PASS", GREEN) + _c("  (type /undo to revert)", DIM))
+    else:
+        print(_c("  Syntax errors found:", RED))
+        for err in rep.get("syntaxErrors", [])[:5]:
+            print(_c(f"    • {err.get('file')}:{err.get('line', '?')} — {err.get('error')}", RED))
+    print("")
+
+
+def _maybe_apply_reply(prompt: str, reply: str, active_dir: Path, *, force_apply: bool = False, explicit_dir: Path | None = None) -> None:
+    if not reply:
+        return
+    if not force_apply and not ws_agent.prompt_requests_workspace_action(prompt):
+        return
+    actions = ws_agent.parse_file_actions(reply)
+    if not actions:
+        return
+    target_dir, outside = (
+        (explicit_dir.expanduser().resolve(), True)
+        if explicit_dir is not None
+        else ws_agent.detect_target_directory(prompt, active_dir)
+    )
+    if outside and sys.stdin.isatty() and not force_apply:
+        try:
+            ans = input(_c(f"  ? Write {len(actions)} file(s) into {target_dir}? [Y/n]: ", YELLOW)).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("")
+            return
+        if ans in ("n", "no"):
+            print(_c("  Skipped writing files (type /apply anytime to write them).", DIM))
+            return
+    rep = ws_agent.apply_file_actions(actions, target_dir, allow_outside_target=outside)
+    _print_apply_summary(rep)
+
+
+def run_interactive(
+    reg: dict[str, Any],
+    *,
+    initial_role: str = "auto",
+    max_tokens: int = 1536,
+    no_think: bool = False,
+    show_think: bool = False,
+    raw_mode: bool = True,
+    force_gpu: bool = False,
+    backend_port: int = 18092,
+) -> int:
+    print_model_table(reg)
+    print(ui.entry("Commands", "/models  /use <role>  /cd <folder>  /pwd  /apply [dir]  /undo  /council <prompt>  /image <file> <prompt>  /think  /raw  /clear  /quit"))
+    print(ui.entry("Folder", f"{Path.cwd()}  (can build & edit files here or in any folder on your Mac)"))
+    print(ui.entry("New line", "Alt+Enter or Ctrl+J") + "\n")
+
+    chosen_port = _pick_free_port(backend_port)
+    gpu_busy = bool(hub.find_active_gpu_trainers()) and not force_gpu
+    if gpu_busy and not show_think:
+        no_think = True
+
+    manager = hub.LlamaBackendManager(reg, backend_port=chosen_port, force_gpu=force_gpu)
+    role = initial_role
+    active_resolved, _ = hub.auto_pick_role(reg, "hello", requested=role, gpu_busy=gpu_busy, force_gpu=force_gpu)
+    history: list[dict[str, Any]] = []
+    closed = threading.Event()
+
+    if sys.stdin.isatty():
+        def _prewarm() -> None:
+            try:
+                if gpu_busy and not force_gpu and no_think:
+                    fast_cpu.ensure_warm_cpu_server(role=role, reasoning_budget=0)
+                else:
+                    rb_warm = 0 if no_think else max(256, max_tokens // 2)
+                    if not closed.is_set():
+                        manager.ensure_role(active_resolved, reasoning_budget=rb_warm)
+                    if closed.is_set():
+                        manager.stop()
+            except Exception:
+                pass
+
+        threading.Thread(target=_prewarm, daemon=True).start()
+
+    def _cleanup(*_a: Any) -> None:
+        closed.set()
+        manager.stop()
+
+    signal.signal(signal.SIGINT, lambda *_: (_cleanup(), sys.exit(0)))
+    signal.signal(signal.SIGTERM, lambda *_: (_cleanup(), sys.exit(0)))
+
+    obl_completer = [
+        "/models", "/list", "/status", "/use", "/cd", "/pwd", "/apply", "/undo",
+        "/council", "/image", "/think", "/raw", "/clear", "/quit",
+    ]
+    prompt_history: list[str] = []
+    last_reply = ""
+
+    try:
+        while True:
+            cur_role = active_resolved if role == "auto" else role
+            mode_tag = "raw" if raw_mode else ("cpu-safe" if gpu_busy else "gpu")
+            try:
+                user_in = ui.pro_prompt_input(
+                    badge="obl",
+                    model_hint=f"{cur_role} ({mode_tag})",
+                    cwd_hint=Path.cwd().name,
+                    status_hint="Enter send · Alt+Enter/Ctrl+J/\\ newline · /cd · /apply · /models",
+                    history=prompt_history,
+                    completer=obl_completer,
+                ).strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if not user_in:
+                continue
+            single_hist = user_in.replace("\n", " ")
+            if not prompt_history or prompt_history[-1] != single_hist:
+                prompt_history.append(single_hist)
+
+            if user_in in ("/quit", "/exit", "exit", "quit"):
+                break
+            if user_in in ("/models", "/list", "/status"):
+                print_model_table(reg)
+                continue
+            if user_in == "/pwd":
+                print(_c(f"Active folder: {Path.cwd()}", CYAN))
+                continue
+            if user_in.startswith("/cd "):
+                target_arg = user_in.split(None, 1)[1].strip()
+                dest = Path(target_arg).expanduser().resolve()
+                safe, why = ws_agent.is_safe_target_path(dest)
+                if not safe:
+                    print(_c(why, RED))
+                else:
+                    if not dest.exists():
+                        dest.mkdir(parents=True, exist_ok=True)
+                    if dest.is_dir():
+                        os.chdir(dest)
+                        print(_c(f"Active folder -> {Path.cwd()}", GREEN))
+                    else:
+                        print(_c(f"Not a directory: {dest}", RED))
+                continue
+            if user_in == "/undo":
+                u = code_eng.undo_last_edit()
+                print(_c(f"Undo ({u['action']}) -> {u['path']}", GREEN) if u["ok"] else _c(u["error"], RED))
+                continue
+            if user_in == "/apply" or user_in.startswith("/apply "):
+                if not last_reply:
+                    print(_c("No previous reply to apply yet.", YELLOW))
+                else:
+                    dir_arg = user_in.split(None, 1)[1].strip() if " " in user_in else ""
+                    tgt = Path(dir_arg).expanduser().resolve() if dir_arg else Path.cwd()
+                    acts = ws_agent.parse_file_actions(last_reply)
+                    if not acts:
+                        print(_c("No file blocks found in the last reply.", YELLOW))
+                    else:
+                        rep = ws_agent.apply_file_actions(acts, tgt, allow_outside_target=True)
+                        _print_apply_summary(rep)
+                continue
+            if user_in == "/clear":
+                history.clear()
+                print(_c("Cleared conversation history.", GREEN))
+                continue
+            if user_in == "/think":
+                show_think = not show_think
+                no_think = not show_think
+                print(f"Reasoning trace display: {'ON' if show_think else 'OFF'}")
+                continue
+            if user_in == "/raw":
+                raw_mode = not raw_mode
+                print(f"Raw direct mode (zero system prompt): {'ON' if raw_mode else 'OFF'}")
+                continue
+            if user_in.startswith("/use "):
+                cand = user_in.split(None, 1)[1].strip()
+                if cand == "auto" or cand in reg["roles"]:
+                    role = cand
+                    try:
+                        active_resolved, reason = hub.auto_pick_role(reg, "hello", requested=role, gpu_busy=gpu_busy, force_gpu=force_gpu)
+                        info = reg["roles"].get(active_resolved) or {}
+                        print(_c(f"Active obliterated model -> {active_resolved} ({info.get('name', active_resolved)})", GREEN))
+                        if "fell back" in reason:
+                            print(_c(f"  Note: {reason}", YELLOW))
+                    except Exception as exc:
+                        print(_c(f"Note: {exc}", YELLOW))
+                else:
+                    print(_c(f"Unknown role '{cand}'. Run /models to see valid obliterated roles.", RED))
+                continue
+            if user_in.startswith("/council "):
+                q = user_in.split(None, 1)[1].strip()
+                manager.stop()
+                run_council_prompt(
+                    reg, q,
+                    max_tokens=min(900, max_tokens),
+                    no_think=True,
+                    raw_mode=raw_mode,
+                    force_gpu=force_gpu,
+                    backend_port=backend_port + 2,
+                )
+                continue
+
+            img_path: str | None = None
+            prompt_text = user_in
+            if user_in.startswith("/image "):
+                parts = shlex.split(user_in[len("/image "):])
+                if len(parts) < 2:
+                    print("Usage: /image /path/to/image.png Your question here")
+                    continue
+                img_path = parts[0]
+                prompt_text = " ".join(parts[1:])
+
+            try:
+                msg_obj = build_user_message(prompt_text, img_path)
+            except Exception as exc:
+                print(_c(f"Error: {exc}", RED))
+                continue
+
+            history.append(msg_obj)
+            pick_prompt = f"image {prompt_text}" if img_path else prompt_text
+            resolved_now, _ = hub.auto_pick_role(reg, pick_prompt, requested=role, gpu_busy=gpu_busy, force_gpu=force_gpu)
+            active_resolved = resolved_now
+            want_write = ws_agent.prompt_requests_workspace_action(prompt_text)
+            if want_write:
+                target_dir, _ = ws_agent.detect_target_directory(prompt_text, Path.cwd())
+                ws_sys = ws_agent.build_workspace_system_instruction(target_dir, prompt_text, include_nalu_persona=False)
+                send_msgs: list[dict[str, Any]] = [{"role": "system", "content": ws_sys}, *history[-12:]]
+                eff_max_tokens = max(max_tokens, 2048)
+            else:
+                send_msgs = (
+                    list(history[-12:])
+                    if raw_mode
+                    else [{"role": "system", "content": _obliterated_system_prompt(reg, resolved_now)}, *history[-12:]]
+                )
+                eff_max_tokens = max_tokens
+
+            rb = 0 if no_think else max(256, eff_max_tokens // 2)
+            use_fast_warm = bool(
+                gpu_busy and not force_gpu and img_path is None and rb == 0
+                and resolved_now in ("micro", "gemma_cpu", "llama_cpu", "compact")
+            )
+            if use_fast_warm:
+                try:
+                    streamed_live = ui.is_tty()
+                    with ui.ShootingStarSpinner(f"{resolved_now} thinking (obliterated · cpu)") as spin:
+                        srv = fast_cpu.ensure_warm_cpu_server(role=resolved_now, reasoning_budget=0)
+
+                        live = ui.ReplyFormatter()
+                        opened = False
+
+                        def _on_chunk(piece: str) -> None:
+                            # The orb turns until the first whole line is ready, then the reply takes its place.
+                            nonlocal opened
+                            ready = live.feed(piece)
+                            if ready:
+                                if not opened:
+                                    opened = True
+                                    spin.stop()
+                                    ready = "\n" + ready
+                                sys.stdout.write(ready)
+                                sys.stdout.flush()
+
+                        fres = fast_cpu.stream_chat_completion(
+                            srv["url"],
+                            send_msgs,
+                            role=srv["role"],
+                            max_tokens=eff_max_tokens,
+                            show_think=show_think,
+                            on_chunk=_on_chunk if streamed_live else None,
+                        )
+                    clean = str(fres["reply"])
+                    last_reply = clean
+                    if streamed_live:
+                        sys.stdout.write(("" if opened else "\n") + live.finish())
+                        sys.stdout.flush()
+                    else:
+                        print(clean, flush=True)
+                    model_name = (reg["roles"].get(srv["role"]) or {}).get("name", srv["role"])
+                    print(_c(f"\n  [{srv['role']} · {model_name} · first token {fres['ttftSec']}s · total {fres['elapsedSec']}s]\n", DIM))
+                    _maybe_apply_reply(prompt_text, clean, Path.cwd())
+                    history.append({"role": "assistant", "content": clean})
+                    continue
+                except Exception as exc:
+                    history.pop()
+                    print(_c(f"Error: {exc}", RED))
+                    continue
+
+            try:
+                with ui.ShootingStarSpinner(f"{resolved_now} thinking (obliterated)"):
+                    res = manager.chat_completion(send_msgs, role=resolved_now, max_tokens=eff_max_tokens, reasoning_budget=rb)
+            except Exception as exc:
+                history.pop()
+                print(_c(f"Error: {exc}", RED))
+                continue
+
+            msg = res["choices"][0]["message"]
+            raw = msg.get("content") or ""
+            reasoning = msg.get("reasoning_content") or ""
+            clean, inline_think = hub.strip_thinking(raw)
+            thought = reasoning or inline_think
+            if not clean.strip():
+                clean = (thought or raw).strip() or "(empty response)"
+            last_reply = clean
+            meta = res["_nalu_router"]
+            model_name = (reg["roles"].get(meta["role"]) or {}).get("name", meta["role"])
+            print(_c(f"\n  [{meta['role']} · {model_name} · {meta['device']} · {meta['elapsedSec']}s]", DIM))
+            if show_think and thought:
+                print(_c(f"  <think>\n{thought}\n  </think>\n", DIM))
+            if ui.is_tty():
+                print(ui.format_cli_markdown(clean), flush=True)
+            else:
+                print(clean, flush=True)
+            print("")
+            _maybe_apply_reply(prompt_text, clean, Path.cwd())
+            history.append({"role": "assistant", "content": clean})
+    finally:
+        closed.set()
+        manager.stop()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="nalu-obl",
+        description="Direct Terminal CLI for your 15 local OBLITERATED / Abliterated / Heretic models only.",
+    )
+    ap.add_argument("prompt", nargs="*", help="One-shot prompt (omit for interactive terminal chat)")
+    ap.add_argument("-m", "--model", "--role", dest="role", default="auto", help="Obliterated model role (auto, micro, compact, gemma_cpu, llama_cpu, vision_cpu, coder_opus, nemotron_74b, agentic_obliterated, coder_30b, vision_omni, precision, critic, fast, qwen4_obliterated, frontier)")
+    ap.add_argument("--image", default=None, help="Attach an image file for multimodal Vision+Text obliterated models")
+    ap.add_argument("--council", action="store_true", help="Query ready cross-family obliterated models side-by-side")
+    ap.add_argument("--list", action="store_true", help="List all 15 OBLITERATED/Heretic models & status")
+    ap.add_argument("--download", default=None, help="Download a role or 'obliterated-top'")
+    ap.add_argument("--serve", action="store_true", help="Start OpenAI-compatible local API on http://127.0.0.1:8090/v1")
+    ap.add_argument("--max-tokens", type=int, default=1536)
+    ap.add_argument("--no-think", action="store_true", help="Disable thinking trace for faster concise output")
+    ap.add_argument("--show-think", action="store_true", help="Display internal reasoning trace")
+    ap.add_argument("--raw", action="store_true", default=True, help="Zero system prompt — talk straight to obliterated model weights (default)")
+    ap.add_argument("--with-system", dest="raw", action="store_false", help="Include a brief model-name system prompt")
+    ap.add_argument("--force-gpu", action="store_true", help="Force Metal GPU even if a trainer is running")
+    ap.add_argument("--backend-port", type=int, default=18092)
+    args = ap.parse_args(argv)
+
+    reg = hub.load_registry()
+
+    if args.list:
+        print_model_table(reg)
+        return 0
+
+    if args.download:
+        return subprocess.call([str(REPO_ROOT / "training/cli/nalu-teacher"), "download", args.download])
+
+    if args.serve:
+        cmd = [str(REPO_ROOT / "training/cli/nalu-teacher"), "serve"]
+        if args.force_gpu:
+            cmd.append("--force-gpu")
+        return subprocess.call(cmd)
+
+    prompt_str = " ".join(args.prompt).strip()
+    if not prompt_str and not sys.stdin.isatty():
+        prompt_str = sys.stdin.read().strip()
+
+    if args.council:
+        if not prompt_str:
+            print("Provide a prompt with --council, e.g.: nalu-obl --council 'your question'")
+            return 1
+        return run_council_prompt(
+            reg,
+            prompt_str,
+            max_tokens=args.max_tokens,
+            no_think=True if not args.show_think else args.no_think,
+            raw_mode=args.raw,
+            force_gpu=args.force_gpu,
+            backend_port=args.backend_port,
+        )
+
+    if prompt_str:
+        gpu_busy = bool(hub.find_active_gpu_trainers()) and not args.force_gpu
+        fast_no_think = args.no_think or (gpu_busy and not args.show_think)
+        pick_prompt = f"image {prompt_str}" if args.image else prompt_str
+        resolved_role, _ = hub.auto_pick_role(reg, pick_prompt, requested=args.role, gpu_busy=gpu_busy, force_gpu=args.force_gpu)
+        want_write = ws_agent.prompt_requests_workspace_action(prompt_str)
+        msgs: list[dict[str, Any]] = []
+        if want_write:
+            target_dir, _ = ws_agent.detect_target_directory(prompt_str, Path.cwd())
+            msgs.append({"role": "system", "content": ws_agent.build_workspace_system_instruction(target_dir, prompt_str, include_nalu_persona=False)})
+            eff_max = max(args.max_tokens, 2048)
+        else:
+            if not args.raw:
+                msgs.append({"role": "system", "content": _obliterated_system_prompt(reg, resolved_role)})
+            eff_max = args.max_tokens
+        msgs.append(build_user_message(prompt_str, args.image))
+
+        if (
+            gpu_busy and not args.force_gpu and args.image is None and fast_no_think
+            and resolved_role in ("micro", "gemma_cpu", "llama_cpu", "compact")
+        ):
+            streamed_live = ui.is_tty()
+            with ui.ShootingStarSpinner(f"{resolved_role} thinking (obliterated · cpu)") as spin:
+                srv = fast_cpu.ensure_warm_cpu_server(role=resolved_role, reasoning_budget=0)
+
+                live = ui.ReplyFormatter()
+                opened = False
+
+                def _on_chunk(piece: str) -> None:
+                    # The orb turns until the first whole line is ready, then the reply takes its place.
+                    nonlocal opened
+                    ready = live.feed(piece)
+                    if ready:
+                        if not opened:
+                            opened = True
+                            spin.stop()
+                            ready = "\n" + ready
+                        sys.stdout.write(ready)
+                        sys.stdout.flush()
+
+                fres = fast_cpu.stream_chat_completion(
+                    srv["url"],
+                    msgs,
+                    role=srv["role"],
+                    max_tokens=eff_max,
+                    show_think=args.show_think,
+                    on_chunk=_on_chunk if streamed_live else None,
+                )
+            if streamed_live:
+                sys.stdout.write(("" if opened else "\n") + live.finish())
+                sys.stdout.flush()
+            else:
+                print(fres["reply"])
+            model_name = (reg["roles"].get(srv["role"]) or {}).get("name", srv["role"])
+            sys.stderr.write(f"[{srv['role']} | {model_name} | cpu | first token {fres['ttftSec']}s | total {fres['elapsedSec']}s]\n")
+            _maybe_apply_reply(prompt_str, str(fres["reply"]), Path.cwd())
+            return 0
+
+        chosen_port = _pick_free_port(args.backend_port)
+        manager = hub.LlamaBackendManager(reg, backend_port=chosen_port, force_gpu=args.force_gpu)
+        try:
+            rb = 0 if fast_no_think else max(256, eff_max // 2)
+            res = manager.chat_completion(msgs, role=resolved_role, max_tokens=eff_max, reasoning_budget=rb)
+            msg = res["choices"][0]["message"]
+            raw = msg.get("content") or ""
+            reasoning = msg.get("reasoning_content") or ""
+            clean, inline_think = hub.strip_thinking(raw)
+            thought = reasoning or inline_think
+            if not clean.strip():
+                clean = (thought or raw).strip() or "(empty response)"
+            meta = res["_nalu_router"]
+            model_name = (reg["roles"].get(meta["role"]) or {}).get("name", meta["role"])
+            sys.stderr.write(f"[{meta['role']} | {model_name} | {meta['device']} | {meta['elapsedSec']}s | {meta['reason']}]\n")
+            if args.show_think and thought:
+                print(f"<think>\n{thought}\n</think>\n")
+            print(clean)
+            _maybe_apply_reply(prompt_str, clean, Path.cwd())
+            return 0
+        finally:
+            manager.stop()
+
+    return run_interactive(
+        reg,
+        initial_role=args.role,
+        max_tokens=args.max_tokens,
+        no_think=args.no_think,
+        show_think=args.show_think,
+        raw_mode=args.raw,
+        force_gpu=args.force_gpu,
+        backend_port=args.backend_port,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

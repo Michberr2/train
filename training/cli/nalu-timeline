@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""nalu-timeline — Master All-Terminals Timeline & Exact Finish ETAs (T1-T7)."""
+from __future__ import annotations
+
+from datetime import datetime
+import json
+import urllib.request
+
+
+def fmt_local(iso: str | None) -> str:
+    if not iso:
+        return "On demand"
+    try:
+        dt = datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone()
+        return dt.strftime("%a %b %d %I:%M %p")
+    except Exception:
+        return str(iso)
+
+
+def main() -> int:
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8789/api/snapshot", timeout=5) as r:
+            snap = json.loads(r.read().decode("utf-8"))
+    except Exception as exc:
+        print(f"Live tracker unreachable on http://127.0.0.1:8789: {exc}")
+        return 1
+
+    mt = snap.get("masterTimeline") or {}
+    agi = snap.get("agiRsi") or {}
+    ops = snap.get("terminalOps") or {}
+    c = mt.get("counts") or {}
+    m = mt.get("milestones") or {}
+
+    print("\n=== NALU MASTER ALL-TERMINALS TIMELINE (LIVE · http://127.0.0.1:8789/timeline) ===")
+    print(
+        f"  Generated: {fmt_local(snap.get('generatedAt'))}  |  "
+        f"Terminals: {c.get('terminalsCount', 7)}  |  "
+        f"Running: {c.get('running', 0)}  |  Queued: {c.get('queued', 0)}  |  "
+        f"Armed: {c.get('armed', 0)}  |  Done: {c.get('completed', 0)}  |  Online: {c.get('online', 0)}"
+    )
+    print(
+        f"  OBLITERATED Council: {agi.get('councilReadyCount', 0)}/{agi.get('councilTotalCount', 15)} READY  |  "
+        f"Tether Tunnel: {ops.get('tunnelUrl') or 'LAN'}"
+    )
+    print(f"  • Stage 6b + 7 GPU Queue Finishes:              {fmt_local(m.get('gpuQueueDoneUtc'))} (~{m.get('stage6bRemMin', '?')}m Stage 6b + ~5m Stage 7)")
+    print(f"  • Full-Scale GPU AGI/RSI (Rounds 1–3) Finishes: {fmt_local(m.get('agiRsiAllRoundsDoneUtc'))} (~{m.get('agiRsiAllRoundsHoursFromNow', '?')}h)")
+    print(f"  • Phase 2 (NaluPodV6-2.5B/5B) Est. Finish:      {fmt_local(m.get('phase2V6DoneUtc'))} (~{m.get('phase2V6HoursFromNow', '?')}h)")
+
+    for term in mt.get("terminals") or []:
+        pid_str = f"PID {term['pid']}" if term.get("pid") else "—"
+        print(f"\n  [{term.get('code','')}] {term.get('name','')}  ({pid_str})")
+        print(f"      {term.get('summary','')}")
+        print(f"      {'STATUS':11s} {'PID':>7s}  {'FINISH':18s}  TASK")
+        print("      " + "-" * 116)
+        for it in term.get("items") or []:
+            st = str(it.get("status", "")).upper()[:11]
+            pid = str(it.get("pid") or "—")
+            fin = (
+                "Completed"
+                if it.get("status") == "completed"
+                else "Always-On 24/7"
+                if it.get("status") == "online"
+                else "On demand"
+                if it.get("status") == "on-demand"
+                else fmt_local(it.get("endUtc"))
+            )
+            print(f"      {st:11s} {pid:>7s}  {fin:18s}  {it.get('title','')}")
+    print()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

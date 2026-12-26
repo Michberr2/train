@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""nalu-tether — 1-Command CLI for Nalu's 100% Local Tethered Agent Ensemble Mesh."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from typing import Any
+
+CLI_DIR = Path(__file__).resolve().parent
+TRAINING_DIR = CLI_DIR.parent
+SWARM_DIR = TRAINING_DIR / "assist" / "swarm"
+VENV_PY = TRAINING_DIR / ".venv-mlx" / "bin" / "python"
+PY_BIN = str(VENV_PY) if VENV_PY.exists() else sys.executable
+DEFAULT_HUB = "http://127.0.0.1:8792"
+
+
+def _req(url: str, *, method: str = "GET", payload: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+    headers = {"Accept": "application/json"}
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            return exc.code, json.loads(raw)
+        except Exception:
+            return exc.code, {"error": raw or str(exc)}
+    except Exception as exc:
+        return 0, {"error": str(exc)}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        prog="nalu-tether",
+        description="Nalu 100% Local Tethered Agent Ensemble Mesh CLI (Zero Cloud, Out-of-Band Policy Gate)",
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_hub = sub.add_parser("hub", help="Start the local Tethered Ensemble Mesh Hub (LAN + optional HTTPS tunnel & website/app relay)")
+    p_hub.add_argument("--host", default="0.0.0.0")
+    p_hub.add_argument("--port", type=int, default=8792)
+    p_hub.add_argument("--tunnel", action="store_true", help="Open encrypted cloudflared HTTPS tunnel so ANY device on cellular/remote Wi-Fi can join")
+    p_hub.add_argument("--public-url", default=None, help="Optional custom HTTPS domain (e.g. https://tether.n4lu.ai)")
+    p_hub.add_argument("--relay", default="", help="Nalu website/app account relay URL (e.g. https://n4lu.com)")
+    p_hub.add_argument("--relay-token", default="", help="Nalu account Bearer token for website/app sync")
+
+    p_join = sub.add_parser("join", help="Tether this device via LAN, HTTPS tunnel, or Nalu Website/App Account Relay")
+    p_join.add_argument("--hub", default=None, help="Direct Hub URL (LAN http://192.168.1.103:8792 or HTTPS tunnel)")
+    p_join.add_argument("--code", default="", help="Pairing code shown by the Hub (for --hub)")
+    p_join.add_argument("--relay", default=None, help="Website/App account relay URL (e.g. https://n4lu.com) — works over 5G / any network")
+    p_join.add_argument("--token", default="", help="Nalu account Bearer token (for --relay)")
+    p_join.add_argument("--opt-in", action="store_true", required=True, help="Explicit opt-in consent")
+    p_join.add_argument("--name", default=None)
+    p_join.add_argument("--surface", default="cli")
+    p_join.add_argument("--ensemble", default="any")
+    p_join.add_argument("--oneshot", action="store_true")
+
+    p_status = sub.add_parser("status", help="Show live tethered devices, ensembles, policy blocks & ledger integrity")
+    p_status.add_argument("--hub", default=DEFAULT_HUB)
+    p_status.add_argument("--json", action="store_true")
+
+    p_goal = sub.add_parser("goal", help="Dispatch a multi-ensemble goal (Research -> Engineering -> Peer-Verifier)")
+    p_goal.add_argument("prompt", help="High-level goal description")
+    p_goal.add_argument("--hub", default=DEFAULT_HUB)
+
+    p_pause = sub.add_parser("pause", help="Engage instant Human Kill Switch (freeze all autonomous dispatch)")
+    p_pause.add_argument("--hub", default=DEFAULT_HUB)
+    p_pause.add_argument("--reason", default="Paused by owner via CLI")
+
+    p_resume = sub.add_parser("resume", help="Disengage Human Kill Switch and resume dispatch")
+    p_resume.add_argument("--hub", default=DEFAULT_HUB)
+    p_resume.add_argument("--reason", default="Resumed by owner via CLI")
+
+    p_verify = sub.add_parser("verify", help="Cryptographically verify the SHA-256 hash-chained audit ledger")
+    p_verify.add_argument("--hub", default=DEFAULT_HUB)
+
+    sub.add_parser("test", help="Run the full multi-process E2E verification suite (zero GPU)")
+
+    args = ap.parse_args()
+
+    if args.cmd == "hub":
+        cmd = [
+            PY_BIN, "-B", str(SWARM_DIR / "nalu_ensemble_mesh.py"),
+            "--host", args.host, "--port", str(args.port),
+        ]
+        if args.tunnel:
+            cmd.append("--tunnel")
+        if args.public_url:
+            cmd.extend(["--public-url", args.public_url])
+        if args.relay:
+            cmd.extend(["--relay", args.relay])
+        if args.relay_token:
+            cmd.extend(["--relay-token", args.relay_token])
+        return subprocess.call(cmd)
+
+    if args.cmd == "join":
+        cmd = [
+            PY_BIN, "-B", str(SWARM_DIR / "tether_node.py"),
+            "--opt-in",
+            "--ensemble", args.ensemble,
+            "--surface", args.surface,
+        ]
+        if args.hub:
+            cmd.extend(["--hub", args.hub, "--code", args.code])
+        if args.relay:
+            cmd.extend(["--relay", args.relay])
+            if args.token:
+                cmd.extend(["--token", args.token])
+        if args.name:
+            cmd.extend(["--name", args.name])
+        if args.oneshot:
+            cmd.append("--oneshot")
+        return subprocess.call(cmd)
+
+    if args.cmd == "status":
+        code, res = _req(f"{args.hub.rstrip('/')}/api/tether/status")
+        if code != 200:
+            print(f"[nalu-tether] Hub unreachable at {args.hub}: {res}")
+            return 1
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        hub = res["hub"]
+        s = res["summary"]
+        led = res["ledger"]
+        print(f"Nalu Local Tethered Ensemble Mesh · {hub['lanUrl']} (Zero Cloud · Root Blocked)")
+        print(f"  Kill Switch: {'PAUSED' if hub['killSwitchActive'] else 'ACTIVE/ARMED'}  |  Ledger SHA-256: {'VALID' if led['valid'] else 'TAMPERED!'} ({led['entries']} entries)")
+        print(f"  Devices: {s['onlineDevices']} online / {s['pairedDevices']} paired  |  Pooled: {s['pooledCpuCores']} CPU cores, {s['pooledVramGb']} GB VRAM")
+        print(f"  Policy Gate: {s['policyAllowed']} allowed / {s['policyBlocked']} blocked  |  Anomalies Caught: {s['anomaliesCaught']}")
+        print(f"  Tasks: queued={s['tasks']['queued']} leased={s['tasks']['leased']} pendingAudit={s['tasks']['pendingPeerAudit']} verified={s['tasks']['verified']} rejected={s['tasks']['rejectedAnomaly']}")
+        if hub.get("publicTunnelUrl"):
+            print(f"  Anywhere HTTPS Tunnel: {hub['publicTunnelUrl']}")
+        if hub.get("relayUrl"):
+            print(f"  Website/App Relay:     {hub['relayUrl']} ({'CONNECTED' if hub.get('relayConnected') else 'SYNCING'})")
+        if hub.get("pairCode"):
+            print(f"  Pair Code: {hub['pairCode']}  |  Anywhere/Browser URL: {hub.get('anywhereUrl') or hub['lanUrl']}")
+            print(f"  Join Mac/PC: {hub['joinCommand']}")
+        return 0
+
+    if args.cmd == "goal":
+        code, res = _req(f"{args.hub.rstrip('/')}/api/tether/goal", method="POST", payload={"goal": args.prompt})
+        print(json.dumps(res, indent=2))
+        return 0 if code == 200 else 1
+
+    if args.cmd == "pause":
+        code, res = _req(f"{args.hub.rstrip('/')}/api/tether/kill-switch", method="POST", payload={"active": True, "reason": args.reason})
+        print(json.dumps(res, indent=2))
+        return 0 if code == 200 else 1
+
+    if args.cmd == "resume":
+        code, res = _req(f"{args.hub.rstrip('/')}/api/tether/kill-switch", method="POST", payload={"active": False, "reason": args.reason})
+        print(json.dumps(res, indent=2))
+        return 0 if code == 200 else 1
+
+    if args.cmd == "verify":
+        code, res = _req(f"{args.hub.rstrip('/')}/api/tether/verify-ledger")
+        print(json.dumps(res, indent=2))
+        return 0 if code == 200 and res.get("valid") else 1
+
+    if args.cmd == "test":
+        return subprocess.call([PY_BIN, "-B", str(SWARM_DIR / "test_nalu_ensemble_mesh.py")])
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,15 @@
+#!/usr/bin/env zsh
+set -euo pipefail
+REPO="/Users/michaelberryii/train"
+LOG="$REPO/training/runs/nalu-agi-rsi-v1/obliterated-prompts-live.log"
+mkdir -p "$(dirname "$LOG")"
+touch "$LOG"
+
+clear
+printf '\033[1;36m==============================================================================\033[0m\n'
+printf '\033[1;37m  NALU OBLITERATED MODELS · LIVE PROMPTS & RESPONSES STREAM (100%% LOCAL)\033[0m\n'
+printf '\033[0;36m  Watching: %s\033[0m\n' "$LOG"
+printf '\033[0;90m  Every prompt sent to any of your 15 OBLITERATED/Heretic models & its live\033[0m\n'
+printf '\033[0;90m  reply streams here in real time. (Dashboard: http://127.0.0.1:8789/agi-rsi)\033[0m\n'
+printf '\033[1;36m==============================================================================\033[0m\n\n'
+exec tail -n 80 -F "$LOG"

@@ -1,0 +1,586 @@
+#!/Users/michaelberryii/train/training/.venv-mlx/bin/python
+"""Nalu External GPU Orchestrator (Google Colab CLI bridge for H100 / A100 / L4 / T4 / TPU).
+
+Uses your Google AI Pro / Google AI Ultra bundled Colab compute units via the official
+`google-colab-cli` (`colab`) to run:
+  - `status`        : Inspect Colab auth, active sessions, and compute-unit balance.
+  - `council`       : Spin up a Colab NVIDIA GPU (H100/A100/L4), run the live Web+arXiv
+                      Qwen/Gemma Frontier-Beating Council & Distillation, download verified
+                      outputs straight into training/local-data/nalu-web-research-v1/, and
+                      automatically `colab stop` so zero compute units leak.
+  - `train-sft`     : Upload NaluPodV5-745M (or fresh 1.7B/3B/7B) + verified SFT JSONL to
+                      Colab NVIDIA H100/A100, train in BF16 FlashAttention via exact MLX-compatible
+                      `nalu_pod_v5_cuda.py`, download `weights.safetensors` + `manifest.json` back
+                      to your Mac, and auto-stop the VM.
+  - `train-pretrain`: Upload uint16 `.bin` shards (or use Drive) to train NaluPodV5/V6-3B on
+                      Colab NVIDIA H100/A100 and download exact MLX-compatible checkpoints back.
+"""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+TRAINING = HERE.parent
+COLAB_DIR = TRAINING / "assist" / "colab_gpu"
+TOKENIZER = TRAINING / "assist" / "tokenizers" / "nalu-bpe-16k-v1" / "tokenizer.json"
+COLAB_BIN = shutil.which("colab") or str(Path.home() / ".local" / "bin" / "colab")
+
+
+FREE_TIER_GPUS = {"T4"}
+
+
+def enforce_zero_extra_cost(gpu: str, allow_paid: bool) -> None:
+    if gpu not in FREE_TIER_GPUS and not allow_paid:
+        raise SystemExit(
+            f"[COST GUARD] Refusing paid GPU '{gpu}' to prevent any extra charges. "
+            "Use free-tier --gpu T4 ($0.00), or pass --allow-paid-gpu only if using included compute units."
+        )
+
+
+def run_cmd(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+    print(f"$ {' '.join(cmd)}", flush=True)
+    return subprocess.run(cmd, check=check, text=True)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for blk in iter(lambda: f.read(4 * 1024 * 1024), b""):
+            h.update(blk)
+    return h.hexdigest()
+
+
+def upload_file_safe(sess: str, local_path: Path, remote_path: str, chunk_mb: int = 12) -> None:
+    """Upload arbitrary-size files to Colab reliably (12 MB SHA-256-verified chunks for large weights)."""
+    size = local_path.stat().st_size
+    chunk_bytes = chunk_mb * 1024 * 1024
+    if size <= chunk_bytes:
+        run_cmd([COLAB_BIN, "upload", "-s", sess, str(local_path), remote_path])
+        return
+
+    sha = _sha256_file(local_path)
+    n_chunks = (size + chunk_bytes - 1) // chunk_bytes
+    print(f"[nalu-colab-gpu] Chunked upload ({size / (1024**2):.1f} MB -> {n_chunks} x {chunk_mb} MB chunks, sha256={sha[:12]}...)", flush=True)
+    remote_dir = "/content/_nalu_up_chunks"
+    subprocess.run(
+        [COLAB_BIN, "exec", "-s", sess],
+        input=f"import os, shutil; shutil.rmtree({remote_dir!r}, ignore_errors=True); os.makedirs({remote_dir!r}, exist_ok=True); os.makedirs(os.path.dirname({remote_path!r}), exist_ok=True)",
+        text=True,
+        check=True,
+    )
+    with tempfile.TemporaryDirectory(prefix="nalu_colab_up_") as td:
+        td_path = Path(td)
+        chunk_jobs: list[tuple[int, Path, str]] = []
+        with local_path.open("rb") as src:
+            for idx in range(n_chunks):
+                data = src.read(chunk_bytes)
+                lp = td_path / f"chunk_{idx:04d}.bin"
+                lp.write_bytes(data)
+                chunk_jobs.append((idx, lp, f"{remote_dir}/chunk_{idx:04d}.bin"))
+
+        def _send(job: tuple[int, Path, str]) -> int:
+            idx, lp, rp = job
+            last_err: Exception | None = None
+            for attempt in range(3):
+                p = subprocess.run([COLAB_BIN, "upload", "-s", sess, str(lp), rp], capture_output=True, text=True)
+                if p.returncode == 0:
+                    return idx
+                last_err = RuntimeError(f"chunk {idx} attempt {attempt+1} failed: {(p.stderr or p.stdout).strip()[:200]}")
+            raise last_err or RuntimeError(f"chunk {idx} failed")
+
+        done = 0
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            futs = [ex.submit(_send, j) for j in chunk_jobs]
+            for fut in as_completed(futs):
+                fut.result()
+                done += 1
+                if done == n_chunks or done % 20 == 0:
+                    print(f"[nalu-colab-gpu]   uploaded {done}/{n_chunks} chunks...", flush=True)
+
+    stitch_py = (
+        f"import hashlib, pathlib, shutil\n"
+        f"d = pathlib.Path({remote_dir!r})\n"
+        f"out = pathlib.Path({remote_path!r})\n"
+        f"h = hashlib.sha256()\n"
+        f"with out.open('wb') as dst:\n"
+        f"    for i in range({n_chunks}):\n"
+        f"        b = (d / f'chunk_{{i:04d}}.bin').read_bytes()\n"
+        f"        dst.write(b); h.update(b)\n"
+        f"got = h.hexdigest()\n"
+        f"shutil.rmtree(d, ignore_errors=True)\n"
+        f"assert got == {sha!r}, f'SHA mismatch: {{got}} != {sha}'\n"
+        f"print(f'[colab] Stitched & SHA-256 verified {{out}} ({{out.stat().st_size}} bytes)', flush=True)\n"
+    )
+    subprocess.run([COLAB_BIN, "exec", "--timeout", "300", "-s", sess], input=stitch_py, text=True, check=True)
+
+
+def download_file_safe(sess: str, remote_path: str, local_path: Path, chunk_mb: int = 12) -> None:
+    """Download arbitrary-size files from Colab reliably (12 MB SHA-256-verified chunks for large weights)."""
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    if remote_path.endswith((".json", ".jsonl", ".txt", ".md")):
+        run_cmd([COLAB_BIN, "download", "-s", sess, remote_path, str(local_path)])
+        return
+    chunk_bytes = chunk_mb * 1024 * 1024
+    remote_dir = "/content/_nalu_dl_chunks"
+    prep_py = (
+        f"import hashlib, json, pathlib, shutil\n"
+        f"src = pathlib.Path({remote_path!r})\n"
+        f"sz = src.stat().st_size\n"
+        f"h = hashlib.sha256()\n"
+        f"with src.open('rb') as f:\n"
+        f"    for blk in iter(lambda: f.read(4*1024*1024), b''): h.update(blk)\n"
+        f"sha = h.hexdigest()\n"
+        f"n = 1\n"
+        f"if sz > {chunk_bytes}:\n"
+        f"    d = pathlib.Path({remote_dir!r})\n"
+        f"    shutil.rmtree(d, ignore_errors=True); d.mkdir(parents=True, exist_ok=True)\n"
+        f"    n = (sz + {chunk_bytes} - 1) // {chunk_bytes}\n"
+        f"    with src.open('rb') as f:\n"
+        f"        for i in range(n):\n"
+        f"            (d / f'chunk_{{i:04d}}.bin').write_bytes(f.read({chunk_bytes}))\n"
+        f"print('NALU_DL_META:' + json.dumps({{'size': sz, 'sha': sha, 'chunks': n}}), flush=True)\n"
+    )
+    p = None
+    for attempt in range(2):
+        try:
+            p = subprocess.run([COLAB_BIN, "exec", "--timeout", "120", "-s", sess], input=prep_py, capture_output=True, text=True, check=True, timeout=150)
+            break
+        except subprocess.TimeoutExpired:
+            if attempt == 0:
+                print("[nalu-colab-gpu] prep exec timed out; restarting kernel and retrying...", flush=True)
+                subprocess.run([COLAB_BIN, "restart-kernel", "-s", sess], check=False, timeout=30)
+            else:
+                raise
+    assert p is not None
+    meta_line = [ln for ln in (p.stdout or "").splitlines() if "NALU_DL_META:" in ln]
+    if not meta_line:
+        raise RuntimeError(f"Failed to read remote file metadata for {remote_path}: {p.stdout[-300:]}")
+    meta = json.loads(meta_line[-1].split("NALU_DL_META:", 1)[1])
+    sz, sha, n_chunks = int(meta["size"]), str(meta["sha"]), int(meta["chunks"])
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    if n_chunks == 1 and sz <= chunk_bytes:
+        run_cmd([COLAB_BIN, "download", "-s", sess, remote_path, str(local_path)])
+        return
+
+    print(f"[nalu-colab-gpu] Chunked download ({sz / (1024**2):.1f} MB -> {n_chunks} x {chunk_mb} MB chunks, sha256={sha[:12]}...)", flush=True)
+    with tempfile.TemporaryDirectory(prefix="nalu_colab_dl_") as td:
+        td_path = Path(td)
+        jobs = [(i, f"{remote_dir}/chunk_{i:04d}.bin", td_path / f"chunk_{i:04d}.bin") for i in range(n_chunks)]
+
+        def _recv(job: tuple[int, str, Path]) -> int:
+            idx, rp, lp = job
+            last_err: Exception | None = None
+            for attempt in range(3):
+                r = subprocess.run([COLAB_BIN, "download", "-s", sess, rp, str(lp)], capture_output=True, text=True)
+                if r.returncode == 0 and lp.is_file():
+                    return idx
+                last_err = RuntimeError(f"dl chunk {idx} attempt {attempt+1} failed: {(r.stderr or r.stdout).strip()[:200]}")
+            raise last_err or RuntimeError(f"dl chunk {idx} failed")
+
+        done = 0
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            futs = [ex.submit(_recv, j) for j in jobs]
+            for fut in as_completed(futs):
+                fut.result()
+                done += 1
+                if done == n_chunks or done % 20 == 0:
+                    print(f"[nalu-colab-gpu]   downloaded {done}/{n_chunks} chunks...", flush=True)
+
+        h = hashlib.sha256()
+        with local_path.open("wb") as dst:
+            for i in range(n_chunks):
+                b = (td_path / f"chunk_{i:04d}.bin").read_bytes()
+                dst.write(b)
+                h.update(b)
+        got = h.hexdigest()
+        if got != sha:
+            raise RuntimeError(f"Downloaded SHA-256 mismatch for {local_path}: {got} != {sha}")
+    subprocess.run([COLAB_BIN, "exec", "-s", sess], input=f"import shutil; shutil.rmtree({remote_dir!r}, ignore_errors=True)", text=True, check=False)
+    print(f"[nalu-colab-gpu] Verified SHA-256 download -> {local_path} ({sz / (1024**2):.1f} MB)", flush=True)
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    print(f"colab binary: {COLAB_BIN}")
+    run_cmd([COLAB_BIN, "version"], check=False)
+    print("\n--- Colab Compute Units & Plan Usage (if not signed in yet, follow browser OAuth once) ---")
+    run_cmd([COLAB_BIN, "usage"], check=False)
+    print("\n--- Active Colab Sessions ---")
+    run_cmd([COLAB_BIN, "sessions"], check=False)
+    return 0
+
+
+def cmd_remedial(args: argparse.Namespace) -> int:
+    enforce_zero_extra_cost(args.gpu, args.allow_paid_gpu)
+    sess = args.session
+    out_local = Path(args.out_dir).resolve()
+    out_local.mkdir(parents=True, exist_ok=True)
+    suffix = "" if args.batch == "v1" else f"-{args.batch}"
+    rep_suffix = "" if args.batch == "v1" else f"_{args.batch}"
+    try:
+        new_cmd = [COLAB_BIN, "new", "-s", sess, "--gpu", args.gpu]
+        if args.high_mem:
+            new_cmd.append("--high-mem")
+        run_cmd(new_cmd)
+        run_cmd([COLAB_BIN, "install", "-s", sess, "transformers", "accelerate", "bitsandbytes", "safetensors"])
+        run_cmd([COLAB_BIN, "upload", "-s", sess, str(COLAB_DIR / "cloud_remedial_distiller.py"), "/content/cloud_remedial_distiller.py"])
+        py_call = (
+            "import subprocess, sys; "
+            f"p = subprocess.Popen([sys.executable, '-u', '/content/cloud_remedial_distiller.py', '--out-dir', '/content/nalu_remedial_out', '--model-id', {args.model_id!r}, '--batch', {args.batch!r}], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True); "
+            "[print(l, end='', flush=True) for l in p.stdout]; raise SystemExit(p.wait())"
+        )
+        subprocess.run([COLAB_BIN, "exec", "--timeout", "2400", "-s", sess], input=py_call, text=True, check=True)
+        run_cmd([COLAB_BIN, "download", "-s", sess, f"/content/nalu_remedial_out/cloud_remedial{rep_suffix}_report.json", str(out_local / f"colab_remedial{rep_suffix}_report.json")], check=False)
+        run_cmd([COLAB_BIN, "download", "-s", sess, f"/content/nalu_remedial_out/nalu-cloud-remedial{suffix}-sft.jsonl", str(out_local / f"nalu-colab-remedial{suffix}-sft.jsonl")], check=False)
+    finally:
+        if not args.keep:
+            print(f"[nalu-colab-gpu] Stopping Colab VM session '{sess}' to preserve compute units...", flush=True)
+            run_cmd([COLAB_BIN, "stop", "-s", sess], check=False)
+    return 0
+
+
+def cmd_council(args: argparse.Namespace) -> int:
+    enforce_zero_extra_cost(args.gpu, args.allow_paid_gpu)
+    sess = args.session
+    out_local = Path(args.out_dir).resolve()
+    out_local.mkdir(parents=True, exist_ok=True)
+    try:
+        new_cmd = [COLAB_BIN, "new", "-s", sess, "--gpu", args.gpu]
+        if args.high_mem:
+            new_cmd.append("--high-mem")
+        run_cmd(new_cmd)
+        run_cmd([COLAB_BIN, "install", "-s", sess, "transformers", "accelerate", "bitsandbytes", "safetensors"])
+        run_cmd([COLAB_BIN, "upload", "-s", sess, str(COLAB_DIR / "colab_teacher_council.py"), "/content/colab_teacher_council.py"])
+        py_call = (
+            "import subprocess, sys; "
+            "p = subprocess.Popen([sys.executable, '-u', '/content/colab_teacher_council.py', '--mode', "
+            f"{args.mode!r}, '--model-id', {args.model_id!r}, '--out-dir', '/content/nalu_colab_out', '--max-tokens', '{args.max_tokens}'], "
+            "stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True); "
+            "[print(line, end='', flush=True) for line in p.stdout]; "
+            "rc = p.wait(); "
+            "raise SystemExit(rc)"
+        )
+        subprocess.run([COLAB_BIN, "exec", "--timeout", "1800", "-s", sess], input=py_call, text=True, check=True)
+        run_cmd([COLAB_BIN, "download", "-s", sess, "/content/nalu_colab_out/frontier_council_report.json", str(out_local / "colab_frontier_council_report.json")], check=False)
+        run_cmd([COLAB_BIN, "download", "-s", sess, "/content/nalu_colab_out/nalu-colab-web-sft.jsonl", str(out_local / "nalu-colab-web-sft.jsonl")], check=False)
+    finally:
+        if not args.keep:
+            print(f"[nalu-colab-gpu] Stopping Colab VM session '{sess}' to preserve compute units...", flush=True)
+            run_cmd([COLAB_BIN, "stop", "-s", sess], check=False)
+    return 0
+
+
+def cmd_train_sft(args: argparse.Namespace) -> int:
+    enforce_zero_extra_cost(args.gpu, args.allow_paid_gpu)
+    sess = args.session
+    out_local = Path(args.out_dir).resolve()
+    out_local.mkdir(parents=True, exist_ok=True)
+    try:
+        if not args.reuse_session:
+            new_cmd = [COLAB_BIN, "new", "-s", sess, "--gpu", args.gpu]
+            if args.high_mem:
+                new_cmd.append("--high-mem")
+            run_cmd(new_cmd)
+            run_cmd([COLAB_BIN, "install", "-s", sess, "safetensors", "tokenizers", "bitsandbytes"])
+            run_cmd([COLAB_BIN, "upload", "-s", sess, str(COLAB_DIR / "nalu_pod_v5_cuda.py"), "/content/nalu_pod_v5_cuda.py"])
+            run_cmd([COLAB_BIN, "upload", "-s", sess, str(TOKENIZER), "/content/tokenizer.json"])
+            run_cmd([COLAB_BIN, "upload", "-s", sess, str(Path(args.sft_jsonl).resolve()), "/content/sft.jsonl"])
+        init_arg = ""
+        if args.init_ckpt:
+            if not args.reuse_session:
+                ckpt = Path(args.init_ckpt).resolve()
+                subprocess.run([COLAB_BIN, "exec", "-s", sess], input="import os; os.makedirs('/content/init_ckpt', exist_ok=True)", text=True, check=True)
+                upload_file_safe(sess, ckpt / "manifest.json", "/content/init_ckpt/manifest.json")
+                upload_file_safe(sess, ckpt / "weights.safetensors", "/content/init_ckpt/weights.safetensors")
+            init_arg = "/content/init_ckpt"
+        cmd_list = [
+            "sys.executable", "/content/nalu_pod_v5_cuda.py", "train-sft",
+            "--scale", args.scale, "--sft-jsonl", "/content/sft.jsonl", "--tokenizer", "/content/tokenizer.json",
+            "--out-dir", "/content/nalu_out", "--steps", str(args.steps), "--batch-size", str(args.batch_size),
+            "--grad-accum", str(args.grad_accum), "--lr", str(args.lr), "--loops", str(args.loops),
+            "--save-bf16",
+        ]
+        if args.gpu == "T4":
+            cmd_list.extend(["--grad-checkpoint", "--optim8bit"])
+        if init_arg:
+            cmd_list.extend(["--init-ckpt", init_arg])
+        py_call = (
+            "import subprocess, sys; "
+            f"p = subprocess.Popen([sys.executable, '-u', *{cmd_list[1:]!r}], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True); "
+            "[print(l, end='', flush=True) for l in p.stdout]; raise SystemExit(p.wait())"
+        )
+        subprocess.run([COLAB_BIN, "exec", "--timeout", "3600", "-s", sess], input=py_call, text=True, check=True)
+        step_dir = f"/content/nalu_out/step-{args.steps:09d}"
+        local_step = out_local / f"step-{args.steps:09d}"
+        local_step.mkdir(parents=True, exist_ok=True)
+        download_file_safe(sess, f"{step_dir}/manifest.json", local_step / "manifest.json")
+        download_file_safe(sess, f"{step_dir}/weights.safetensors", local_step / "weights.safetensors")
+        print(f"\n[nalu-colab-gpu] Downloaded 100% MLX-compatible Nalu checkpoint -> {local_step}", flush=True)
+    finally:
+        if not args.keep:
+            print(f"[nalu-colab-gpu] Stopping Colab VM session '{sess}' to preserve compute units...", flush=True)
+            run_cmd([COLAB_BIN, "stop", "-s", sess], check=False)
+    return 0
+
+
+def cmd_train_pretrain(args: argparse.Namespace) -> int:
+    enforce_zero_extra_cost(args.gpu, args.allow_paid_gpu)
+    sess = args.session
+    out_local = Path(args.out_dir).resolve()
+    out_local.mkdir(parents=True, exist_ok=True)
+    data_local = Path(args.data).resolve()
+    try:
+        new_cmd = [COLAB_BIN, "new", "-s", sess, "--gpu", args.gpu]
+        if args.high_mem:
+            new_cmd.append("--high-mem")
+        run_cmd(new_cmd)
+        run_cmd([COLAB_BIN, "install", "-s", sess, "safetensors"])
+        run_cmd([COLAB_BIN, "upload", "-s", sess, str(COLAB_DIR / "nalu_pod_v5_cuda.py"), "/content/nalu_pod_v5_cuda.py"])
+        subprocess.run([COLAB_BIN, "exec", "-s", sess], input="import os; os.makedirs('/content/bins', exist_ok=True)", text=True, check=True)
+        bins = sorted(data_local.glob("*.bin"))[: args.max_shards] if data_local.is_dir() else [data_local]
+        for b in bins:
+            run_cmd([COLAB_BIN, "upload", "-s", sess, str(b), f"/content/bins/{b.name}"])
+        init_arg = ""
+        if args.init_ckpt:
+            ckpt = Path(args.init_ckpt).resolve()
+            subprocess.run([COLAB_BIN, "exec", "-s", sess], input="import os; os.makedirs('/content/init_ckpt', exist_ok=True)", text=True, check=True)
+            upload_file_safe(sess, ckpt / "manifest.json", "/content/init_ckpt/manifest.json")
+            upload_file_safe(sess, ckpt / "weights.safetensors", "/content/init_ckpt/weights.safetensors")
+            init_arg = "/content/init_ckpt"
+        cmd_list = [
+            "/content/nalu_pod_v5_cuda.py", "train-pretrain",
+            "--scale", args.scale, "--data", "/content/bins", "--out-dir", "/content/nalu_pre_out",
+            "--steps", str(args.steps), "--batch-size", str(args.batch_size), "--grad-accum", str(args.grad_accum),
+            "--lr", str(args.lr), "--loops", str(args.loops),
+        ]
+        if init_arg:
+            cmd_list.extend(["--init-ckpt", init_arg])
+        py_call = (
+            "import subprocess, sys; "
+            f"p = subprocess.Popen([sys.executable, '-u', *{cmd_list!r}], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True); "
+            "[print(l, end='', flush=True) for l in p.stdout]; raise SystemExit(p.wait())"
+        )
+        subprocess.run([COLAB_BIN, "exec", "--timeout", "3600", "-s", sess], input=py_call, text=True, check=True)
+        step_dir = f"/content/nalu_pre_out/step-{args.steps:09d}"
+        local_step = out_local / f"step-{args.steps:09d}"
+        local_step.mkdir(parents=True, exist_ok=True)
+        download_file_safe(sess, f"{step_dir}/manifest.json", local_step / "manifest.json")
+        download_file_safe(sess, f"{step_dir}/weights.safetensors", local_step / "weights.safetensors")
+        print(f"\n[nalu-colab-gpu] Downloaded MLX-compatible pretrained Nalu checkpoint -> {local_step}", flush=True)
+    finally:
+        if not args.keep:
+            print(f"[nalu-colab-gpu] Stopping Colab VM session '{sess}' to preserve compute units...", flush=True)
+            run_cmd([COLAB_BIN, "stop", "-s", sess], check=False)
+    return 0
+
+
+def cmd_pull_ckpt(args: argparse.Namespace) -> int:
+    sess = args.session
+    local_step = Path(args.out_dir).resolve()
+    local_step.mkdir(parents=True, exist_ok=True)
+    try:
+        download_file_safe(sess, f"{args.remote_dir}/manifest.json", local_step / "manifest.json")
+        download_file_safe(sess, f"{args.remote_dir}/weights.safetensors", local_step / "weights.safetensors")
+        print(f"\n[nalu-colab-gpu] Downloaded & SHA-256 verified MLX-compatible Nalu checkpoint -> {local_step}", flush=True)
+    finally:
+        if not args.keep:
+            print(f"[nalu-colab-gpu] Stopping Colab VM session '{sess}' to preserve compute units...", flush=True)
+            run_cmd([COLAB_BIN, "stop", "-s", sess], check=False)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Nalu External Google Colab GPU Orchestrator (H100/A100/L4/T4)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status", help="Show Colab compute units, auth status, and active sessions")
+
+    p_pull = sub.add_parser("pull-ckpt", help="Download SHA-256-verified checkpoint from an active Colab session and stop VM")
+    p_pull.add_argument("--session", required=True)
+    p_pull.add_argument("--remote-dir", required=True)
+    p_pull.add_argument("--out-dir", required=True)
+    p_pull.add_argument("--keep", action="store_true")
+
+    p_r = sub.add_parser("remedial", help="Run Coding/Math/Instruction/CAD Remedial Distiller on FREE Colab T4 ($0.00)")
+    p_r.add_argument("--gpu", default="T4", choices=["T4", "L4", "G4", "A100", "H100"])
+    p_r.add_argument("--allow-paid-gpu", action="store_true")
+    p_r.add_argument("--high-mem", action="store_true")
+    p_r.add_argument("--batch", default="v1", choices=["v1", "v2", "all"])
+    p_r.add_argument("--model-id", default="Qwen/Qwen2.5-7B-Instruct")
+    p_r.add_argument("--session", default="nalu-remedial")
+    p_r.add_argument("--out-dir", default=str(TRAINING / "local-data" / "nalu-4pillars-v1"))
+    p_r.add_argument("--keep", action="store_true")
+
+    p_c = sub.add_parser("council", help="Run Qwen/Gemma Live Web+arXiv Frontier Council & Distillation on Colab GPU")
+    p_c.add_argument("--gpu", default="T4", choices=["T4", "L4", "G4", "A100", "H100"])
+    p_c.add_argument("--allow-paid-gpu", action="store_true", help="Explicitly opt into paid compute-unit GPUs (L4/A100/H100)")
+    p_c.add_argument("--high-mem", action="store_true")
+    p_c.add_argument("--mode", default="council", choices=["council", "distill"])
+    p_c.add_argument("--model-id", default="")
+    p_c.add_argument("--max-tokens", type=int, default=1200)
+    p_c.add_argument("--session", default="nalu-council")
+    p_c.add_argument("--out-dir", default=str(TRAINING / "local-data" / "nalu-web-research-v1"))
+    p_c.add_argument("--keep", action="store_true")
+
+    p_s = sub.add_parser("train-sft", help="Train NaluPodV5/V6 natively on Colab NVIDIA GPU (MLX safetensors compatible)")
+    p_s.add_argument("--gpu", default="T4", choices=["T4", "L4", "G4", "A100", "H100"])
+    p_s.add_argument("--allow-paid-gpu", action="store_true", help="Explicitly opt into paid compute-unit GPUs")
+    p_s.add_argument("--high-mem", action="store_true")
+    p_s.add_argument("--init-ckpt", default="")
+    p_s.add_argument("--scale", default="745m", choices=["745m", "1.7b", "3b", "7b"])
+    p_s.add_argument("--sft-jsonl", required=True)
+    p_s.add_argument("--out-dir", default=str(TRAINING / "runs" / "nalu-colab-sft-v1"))
+    p_s.add_argument("--steps", type=int, default=300)
+    p_s.add_argument("--batch-size", type=int, default=4)
+    p_s.add_argument("--grad-accum", type=int, default=4)
+    p_s.add_argument("--lr", type=float, default=2e-5)
+    p_s.add_argument("--loops", type=int, default=6)
+    p_s.add_argument("--session", default="nalu-train")
+    p_s.add_argument("--reuse-session", action="store_true", help="Reuse an already-provisioned & uploaded session")
+    p_s.add_argument("--keep", action="store_true")
+
+    p_p = sub.add_parser("train-pretrain", help="Pretrain/continue NaluPodV5/V6-3B/7B on Colab NVIDIA GPU (MLX compatible)")
+    p_p.add_argument("--gpu", default="T4", choices=["T4", "L4", "G4", "A100", "H100"])
+    p_p.add_argument("--allow-paid-gpu", action="store_true", help="Explicitly opt into paid compute-unit GPUs")
+    p_p.add_argument("--high-mem", action="store_true")
+    p_p.add_argument("--init-ckpt", default="")
+    p_p.add_argument("--scale", default="3b", choices=["745m", "1.7b", "3b", "7b"])
+    p_p.add_argument("--data", required=True, help="Path to uint16 .bin shard or directory of shards")
+    p_p.add_argument("--max-shards", type=int, default=4)
+    p_p.add_argument("--out-dir", default=str(TRAINING / "runs" / "nalu-colab-pretrain-v1"))
+    p_p.add_argument("--steps", type=int, default=1000)
+    p_p.add_argument("--batch-size", type=int, default=8)
+    p_p.add_argument("--grad-accum", type=int, default=8)
+    p_p.add_argument("--lr", type=float, default=3e-4)
+    p_p.add_argument("--loops", type=int, default=2)
+    p_p.add_argument("--session", default="nalu-pretrain")
+    p_p.add_argument("--keep", action="store_true")
+
+    p_v6 = sub.add_parser("v6-4pillars", help="End-to-end Colab GPU: Qwen+Gemma 4-pillar distill + NaluPodV6-2.5B/5B SFT -> MLX weights")
+    p_v6.add_argument("--gpu", default="T4", choices=["T4", "L4", "G4", "A100", "H100"])
+    p_v6.add_argument("--allow-paid-gpu", action="store_true", help="Explicitly opt into paid compute-unit GPUs")
+    p_v6.add_argument("--high-mem", action="store_true")
+    p_v6.add_argument("--scale", default="7b", choices=["745m", "1.7b", "3b", "7b"], help="3b=2.52B (1.29GB Q4), 7b=4.94B (2.53GB Q4)")
+    p_v6.add_argument("--init-ckpt", default="", help="Optional existing NaluPodV5 checkpoint to upgrade instead of fresh V6")
+    p_v6.add_argument("--steps", type=int, default=400)
+    p_v6.add_argument("--batch-size", type=int, default=4)
+    p_v6.add_argument("--grad-accum", type=int, default=4)
+    p_v6.add_argument("--lr", type=float, default=3e-5)
+    p_v6.add_argument("--loops", type=int, default=6)
+    p_v6.add_argument("--out-dir", default=str(TRAINING / "runs" / "nalu-pod-v6-4pillars-colab"))
+    p_v6.add_argument("--session", default="nalu-v6-4pillars")
+    p_v6.add_argument("--keep", action="store_true")
+    return p
+
+
+def cmd_v6_4pillars(args: argparse.Namespace) -> int:
+    enforce_zero_extra_cost(args.gpu, args.allow_paid_gpu)
+    """Single-session Colab GPU end-to-end pipeline: Council+Distill -> Merge 4 Pillars -> Train V6 -> Pull MLX weights."""
+    sess = args.session
+    out_local = Path(args.out_dir).resolve()
+    out_local.mkdir(parents=True, exist_ok=True)
+    p4_dir = TRAINING / "local-data" / "nalu-4pillars-v1"
+    p4_dir.mkdir(parents=True, exist_ok=True)
+    # Refresh local merged 4-pillar pack before upload
+    merger = TRAINING / "assist" / "frontier_agent" / "merge_4pillars_pack.py"
+    if merger.is_file():
+        run_cmd([sys.executable, "-B", str(merger)], check=False)
+    master_sft = p4_dir / "nalu-4pillars-master-sft.jsonl"
+
+    try:
+        new_cmd = [COLAB_BIN, "new", "-s", sess, "--gpu", args.gpu]
+        if args.high_mem:
+            new_cmd.append("--high-mem")
+        run_cmd(new_cmd)
+        run_cmd([COLAB_BIN, "install", "-s", sess, "transformers", "accelerate", "bitsandbytes", "safetensors", "tokenizers"])
+        run_cmd([COLAB_BIN, "upload", "-s", sess, str(COLAB_DIR / "colab_teacher_council.py"), "/content/colab_teacher_council.py"])
+        run_cmd([COLAB_BIN, "upload", "-s", sess, str(COLAB_DIR / "nalu_pod_v5_cuda.py"), "/content/nalu_pod_v5_cuda.py"])
+        run_cmd([COLAB_BIN, "upload", "-s", sess, str(TOKENIZER), "/content/tokenizer.json"])
+        if master_sft.is_file() and master_sft.stat().st_size > 0:
+            run_cmd([COLAB_BIN, "upload", "-s", sess, str(master_sft), "/content/local_4pillars.jsonl"])
+
+        # Step 1: Run Qwen + Gemma live web+arXiv council & distillation on Colab GPU
+        py1 = (
+            "import subprocess, sys; "
+            "p = subprocess.Popen([sys.executable, '-u', '/content/colab_teacher_council.py', '--mode', 'council', "
+            "'--out-dir', '/content/nalu_colab_out', '--max-tokens', '1200'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True); "
+            "[print(l, end='', flush=True) for l in p.stdout]; raise SystemExit(p.wait())"
+        )
+        subprocess.run([COLAB_BIN, "exec", "--timeout", "1800", "-s", sess], input=py1, text=True, check=True)
+        run_cmd([COLAB_BIN, "download", "-s", sess, "/content/nalu_colab_out/frontier_council_report.json", str(p4_dir / "colab_frontier_council_report.json")], check=False)
+        run_cmd([COLAB_BIN, "download", "-s", sess, "/content/nalu_colab_out/nalu-colab-web-sft.jsonl", str(p4_dir / "nalu-colab-4pillars-sft.jsonl")], check=False)
+
+        # Step 2: Merge Colab verified SFT + uploaded local 4-pillar SFT on the VM
+        py_merge = (
+            "from pathlib import Path\n"
+            "rows = []\n"
+            "for p in [Path('/content/local_4pillars.jsonl'), Path('/content/nalu_colab_out/nalu-colab-web-sft.jsonl')]:\n"
+            "    if p.is_file(): rows.extend([l for l in p.read_text().splitlines() if l.strip()])\n"
+            "Path('/content/combined_4pillars.jsonl').write_text('\\n'.join(rows) + '\\n')\n"
+            "print(f'Combined {len(rows)} verified 4-pillar SFT rows for Nalu training')\n"
+        )
+        subprocess.run([COLAB_BIN, "exec", "-s", sess], input=py_merge, text=True, check=True)
+
+        # Step 3: Train NaluPodV5/V6 natively in BF16 CUDA (100% MLX safetensors compatible)
+        init_arg = ""
+        if args.init_ckpt:
+            ckpt = Path(args.init_ckpt).resolve()
+            subprocess.run([COLAB_BIN, "exec", "-s", sess], input="import os; os.makedirs('/content/init_ckpt', exist_ok=True)", text=True, check=True)
+            upload_file_safe(sess, ckpt / "manifest.json", "/content/init_ckpt/manifest.json")
+            upload_file_safe(sess, ckpt / "weights.safetensors", "/content/init_ckpt/weights.safetensors")
+            init_arg = "/content/init_ckpt"
+        tcmd = [
+            "/content/nalu_pod_v5_cuda.py", "train-sft",
+            "--scale", args.scale, "--sft-jsonl", "/content/combined_4pillars.jsonl", "--tokenizer", "/content/tokenizer.json",
+            "--out-dir", "/content/nalu_v6_out", "--steps", str(args.steps), "--batch-size", str(args.batch_size),
+            "--grad-accum", str(args.grad_accum), "--lr", str(args.lr), "--loops", str(args.loops),
+        ]
+        if init_arg:
+            tcmd.extend(["--init-ckpt", init_arg])
+        py2 = (
+            "import subprocess, sys; "
+            f"p = subprocess.Popen([sys.executable, '-u', *{tcmd!r}], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True); "
+            "[print(l, end='', flush=True) for l in p.stdout]; raise SystemExit(p.wait())"
+        )
+        subprocess.run([COLAB_BIN, "exec", "--timeout", "3600", "-s", sess], input=py2, text=True, check=True)
+
+        step_dir = f"/content/nalu_v6_out/step-{args.steps:09d}"
+        local_step = out_local / f"step-{args.steps:09d}"
+        local_step.mkdir(parents=True, exist_ok=True)
+        download_file_safe(sess, f"{step_dir}/manifest.json", local_step / "manifest.json")
+        download_file_safe(sess, f"{step_dir}/weights.safetensors", local_step / "weights.safetensors")
+        print(f"\n[nalu-colab-gpu] Downloaded 4-Pillar MLX-compatible Nalu checkpoint -> {local_step}", flush=True)
+    finally:
+        if not args.keep:
+            print(f"[nalu-colab-gpu] Stopping Colab VM session '{sess}' to preserve compute units...", flush=True)
+            run_cmd([COLAB_BIN, "stop", "-s", sess], check=False)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.cmd == "status":
+        return cmd_status(args)
+    if args.cmd == "pull-ckpt":
+        return cmd_pull_ckpt(args)
+    if args.cmd == "remedial":
+        return cmd_remedial(args)
+    if args.cmd == "council":
+        return cmd_council(args)
+    if args.cmd == "train-sft":
+        return cmd_train_sft(args)
+    if args.cmd == "train-pretrain":
+        return cmd_train_pretrain(args)
+    if args.cmd == "v6-4pillars":
+        return cmd_v6_4pillars(args)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

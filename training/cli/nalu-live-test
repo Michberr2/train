@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+exec /opt/homebrew/bin/python3 -B "$REPO_ROOT/training/assist/eval/nalu_live_test_runner.py" "$@"
