@@ -53,10 +53,12 @@ for _p in (str(CLI_DIR), str(TRAINING / "assist" / "tools"), str(TRAINING / "ass
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import nalu_agent as agent  # noqa: E402
 import nalu_agent_tools as tools  # noqa: E402
 import nalu_code_engine as code_eng  # noqa: E402
 import nalu_design_marketing as design_mkt  # noqa: E402
 import nalu_fast_backend as fast_cpu  # noqa: E402
+import nalu_game as game_mod  # noqa: E402
 import nalu_logo as ui  # noqa: E402
 import nalu_media_ops as media  # noqa: E402
 import nalu_phone_bridge as phone_bridge  # noqa: E402
@@ -218,22 +220,10 @@ atexit.register(_stop_cpu_fallback)
 
 
 def _gpu_trainer_busy() -> bool:
-    live = _detect_live_train_status()
-    if live.get("state") == "running":
-        pid = live.get("pid")
-        if isinstance(pid, int) and pid > 0:
-            try:
-                os.kill(pid, 0)
-                return True
-            except OSError:
-                pass
+    """Asks what is running now. A status file can still say "running" after a crash or a restart."""
     try:
-        ps = subprocess.check_output(["ps", "-axww", "-o", "command"], text=True, timeout=5)
-        return any(
-            ("--device gpu" in ln or "--device=gpu" in ln)
-            and any(k in ln for k in ("train_pod_v2.py", "train_image", "train_video", "train_3d", "train_platonic", "chat_sft_pod"))
-            for ln in ps.splitlines()
-        )
+        import teacher_hub as hub  # noqa: E402
+        return bool(hub.find_active_gpu_trainers())
     except Exception:
         return False
 
@@ -257,9 +247,6 @@ def _prewarm_local_cpu_async() -> None:
         return
     if BACKEND_MODE.lower() == "daemon":
         return
-    if BACKEND_MODE.lower() == "auto" and not _gpu_trainer_busy():
-        return
-
     def _warm() -> None:
         try:
             fast_cpu.ensure_warm_cpu_server(role=CPU_MODEL_ROLE)
@@ -339,43 +326,24 @@ def _ask_local_cpu(prompt: str, *, max_tokens: int = 1024, stream_to_tty: bool =
             eff_max_tokens = max_tokens
 
         spin_lbl = (
-            f"Nalu thinking ({probed['role']}@cpu)"
+            "Nalu thinking"
             if is_warm and probed
-            else f"Warming persistent Nalu ({want_role}@cpu · one-time boot)"
+            else "Loading Nalu, once"
         )
         sys_msg = {"role": "system", "content": sys_content}
-        msgs = [sys_msg, *_CPU_CHAT_HISTORY[-8:], {"role": "user", "content": prompt}]
+        fast_cpu.keep_recent(_CPU_CHAT_HISTORY, max_tokens=eff_max_tokens + len(sys_content) // 3)
+        msgs = [sys_msg, *_CPU_CHAT_HISTORY, {"role": "user", "content": prompt}]
 
         streamed_live = bool(stream_to_tty and TTY)
-        with ui.ShootingStarSpinner(spin_lbl) as spin:
+        with ui.LiveReply(spin_lbl) as live:
             srv = fast_cpu.ensure_warm_cpu_server(role=want_role, reasoning_budget=0)
-
-            live = ui.ReplyFormatter()
-            opened = False
-
-            def _on_chunk(piece: str) -> None:
-                # The orb turns until the first whole line is ready, then the reply takes its place.
-                nonlocal opened
-                ready = live.feed(piece)
-                if ready:
-                    if not opened:
-                        opened = True
-                        spin.stop()
-                        ready = "\n" + ready
-                    sys.stdout.write(ready)
-                    sys.stdout.flush()
-
             res = fast_cpu.stream_chat_completion(
                 srv["url"],
                 msgs,
                 role=srv["role"],
                 max_tokens=eff_max_tokens,
-                on_chunk=_on_chunk if streamed_live else None,
+                on_chunk=live.feed if streamed_live else None,
             )
-
-        if streamed_live:
-            sys.stdout.write(("" if opened else "\n") + live.finish())
-            sys.stdout.flush()
 
         clean = str(res.get("reply") or "").strip()
         _CPU_CHAT_HISTORY.append({"role": "user", "content": prompt})
@@ -391,10 +359,8 @@ def _chat_backend(prompt: str, *, deep_verify: bool = False, stream_to_tty: bool
     if mode == "cpu":
         return _ask_local_cpu(prompt, stream_to_tty=stream_to_tty)
 
-    if mode == "auto" and _gpu_trainer_busy():
-        st = _http_json("/api/nalu/status", timeout=1)
-        if not st.get("ok") or st.get("device") == "gpu" or st.get("offline"):
-            return _ask_local_cpu(prompt, stream_to_tty=stream_to_tty)
+    if mode == "auto" and not deep_verify:  # the warm model starts to answer at once; the chat server is for --backend daemon and checked answers
+        return _ask_local_cpu(prompt, stream_to_tty=stream_to_tty)
 
     with ui.ShootingStarSpinner("Nalu thinking (:8787 local daemon)"):
         res = _http_json(
@@ -454,6 +420,16 @@ def cmd_ask(prompt: str, *, deep_verify: bool = False, raw_json: bool = False) -
     if meta_bits and TTY:
         print(dim(f"\n  {' · '.join(meta_bits)}\n"))
     return 0
+
+
+def cmd_agent(task: str, *, auto_yes: bool = False) -> int:
+    """Work on a task in this folder: look, change, run and check until it is done."""
+    global _LAST_AI_REPLY
+    res = agent.run_task(task, before=_CPU_CHAT_HISTORY, role=CPU_MODEL_ROLE.strip() or "auto", yes=auto_yes)
+    _LAST_AI_REPLY = res.get("answer") or ""
+    if _LAST_AI_REPLY:
+        _CPU_CHAT_HISTORY.extend(({"role": "user", "content": task}, {"role": "assistant", "content": _LAST_AI_REPLY}))
+    return 0 if res["ok"] else 1
 
 
 def cmd_code(
@@ -877,11 +853,11 @@ def cmd_timeline() -> int:
         status = st["status"]
         print(ui.entry(status, f"{st['order']}. {st['name']}", dot={"done": "good", "running": "ice"}.get(status, "warn")))
         print(ui.entry("", f"{st['modality']} · {st['etaHours']} · {st['detail']}"))
-    print(bold("\n  Phase 2: Multi-Device Zero-Cloud Scaling (NaluMeshGrid Int8 DiLoCo):"))
-    print(dim("    • Seed Mesh (10-50 devices):  Nalu-LCM-3B->7B, Multi-Speaker Duplex Voice, 512px Image"))
-    print(dim("    • Community Grid (250-1K):    Nalu-LCM-12B->27B, 1024px Image Flow-DiT, 720p Video"))
-    print(dim("    • Global Swarm (2.5K-10K+):   Nalu-LCM-64B->128B, 1080p/2K Physics-Locked Video -> rainbow-unicorn gate"))
-    print(dim("\n  Excluded Until Owner Approval: Nalu Spatial Vision, Live AR & Indoor/Outdoor Maps\n"))
+    print(ui.section("Phase 2, across many devices (NaluMeshGrid Int8 DiLoCo)"))
+    print(ui.entry("10-50", "Seed mesh: Nalu-LCM 3B to 7B, multi-speaker duplex voice, 512px images"))
+    print(ui.entry("250-1K", "Community grid: Nalu-LCM 12B to 27B, 1024px Flow-DiT images, 720p video"))
+    print(ui.entry("2.5K-10K+", "Global swarm: Nalu-LCM 64B to 128B, 1080p/2K physics-locked video, then the rainbow-unicorn gate"))
+    print("\n" + ui.entry("On hold", "Until the owner approves: Nalu Spatial Vision, live AR, indoor and outdoor maps") + "\n")
     return 0
 
 
@@ -973,6 +949,9 @@ def cmd_mesh(action: str) -> int:
 
 _HELP: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     ("Build", (
+        ("<say what you want done>", "Nalu looks, edits, runs and checks here, asking first"),
+        ("/agent <task>", "The same, when you want to be sure it acts"),
+        ("!<command>", "Run a command yourself"),
         ("/code <task>", "Write code with this folder as context"),
         ("/edit <file> <find> <replace>", "Change a file, with a diff and a backup"),
         ("/apply [folder]", "Write files from the last reply into this or any folder"),
@@ -1007,12 +986,13 @@ _HELP: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("/style [show|set|remember]", "How Nalu talks to you"),
         ("/status  /timeline  /pipeline", "Training progress and controls"),
         ("/bench  /mesh  /models", "Test results, mesh and checkpoints"),
+        ("/game [--endless]", "Endless Nalu dino runner — eat frontier model logos"),
         ("/logo  /reset  /quit", "Show the logo, start fresh, leave"),
     )),
     ("Phone", (
         ("nalu sms status | send <+1...> <msg>", "Owner-only SMS status or explicit outbound text"),
         ("nalu call <+1...> [--goal ...]", "Place a signed outbound Telnyx voice call"),
-        ("nalu phone status | start [--tunnel] | test <msg>", "Connect SMS & calls to this exact local Nalu AI"),
+        ("nalu phone status|start|test <msg>", "Connect SMS & calls to this exact local Nalu AI"),
     )),
 )
 
@@ -1108,12 +1088,22 @@ def run_repl() -> int:
                 print(json.dumps(tools.inspect_macos_screen(), indent=2))
                 continue
 
+            if line.startswith("!") and line[1:].strip():
+                try:
+                    subprocess.run(["/bin/zsh", "-c", line[1:].strip()])
+                except KeyboardInterrupt:
+                    print("")
+                continue
+
             if line.startswith("/"):
                 raw_op, _, arg_str = line.partition(" ")
                 op = raw_op.lower()
                 arg_str = arg_str.strip()
 
                 # Free-text slash commands: never choke on apostrophes/contractions
+                if op == "/agent" and arg_str:
+                    cmd_agent(arg_str)
+                    continue
                 if op == "/code" and arg_str:
                     cmd_code(arg_str, exec_py=False)
                     continue
@@ -1167,6 +1157,20 @@ def run_repl() -> int:
 
                 if op == "/logo":
                     _print_banner(compact="--compact" in rest)
+                elif op in ("/game", "/hunt", "/dino"):
+                    spd = 1.0
+                    if "--speed" in rest:
+                        idx = rest.index("--speed")
+                        if idx + 1 < len(rest):
+                            try:
+                                spd = float(rest[idx + 1])
+                            except ValueError:
+                                spd = 1.0
+                    game_mod.play_nalu_hunt(
+                        endless_zen=("--endless" in rest or "--zen" in rest),
+                        speed=spd,
+                        demo_frames=28 if "--demo" in rest else 0,
+                    )
                 elif op == "/pwd":
                     print(cyan(f"Active workspace: {Path.cwd()}"))
                 elif op == "/cd" and rest:
@@ -1244,8 +1248,14 @@ def run_repl() -> int:
                     print(yellow(f"Unknown or incomplete command: {line}. Try /help."))
                 continue
 
-            # Default: natural chat / coding reply
-            cmd_ask(line)
+            # Default: sums and the time at once, work on files through the agent, anything else as chat
+            quick = agent.instant(line)
+            if quick is not None:
+                print(f"\n  {bold(quick)}\n")
+            elif agent.wants_agent(line):
+                cmd_agent(line)
+            else:
+                cmd_ask(line)
     finally:
         try:
             if hist is not None and prompt_history:
@@ -1277,10 +1287,19 @@ def build_parser() -> argparse.ArgumentParser:
     s_logo.add_argument("--compact", action="store_true", help="Smaller logo")
     s_logo.add_argument("--no-anim", action="store_true", help="Skip the opening animation")
 
+    s_game = sub.add_parser("game", aliases=["hunt", "dino"], help="Play Nalu Hunt — endless dino runner eating frontier model logos")
+    s_game.add_argument("--endless", "--zen", dest="endless", action="store_true", help="Endless Zen mode (hurdles never stop your run)")
+    s_game.add_argument("--speed", type=float, default=1.0, help="Starting run speed multiplier (0.6 - 2.2)")
+    s_game.add_argument("--demo", type=int, nargs="?", const=28, default=0, help="Render a non-interactive demo preview of N frames")
+
     s_ask = sub.add_parser("ask", help="Ask Nalu locally (coding, texting, math, tools)")
     s_ask.add_argument("prompt", nargs="+")
     s_ask.add_argument("--verify", action="store_true")
     s_ask.add_argument("--json", action="store_true")
+
+    s_agent = sub.add_parser("agent", help="Do a task in this folder: look, edit, run, check and fix until done")
+    s_agent.add_argument("task", nargs="+")
+    s_agent.add_argument("-y", "--yes", action="store_true", help="Do not ask before edits and commands (risky ones still ask)")
 
     s_code = sub.add_parser("code", help="Coding agent with multi-file context, self-repair & transactional save")
     s_code.add_argument("task", nargs="+")
@@ -1454,7 +1473,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 _KNOWN_SUBCOMMANDS = frozenset(
     {
-        "logo", "ask", "code", "edit", "undo", "verify", "review", "sec-audit",
+        "logo", "game", "hunt", "dino", "ask", "agent", "code", "edit", "undo", "verify", "review", "sec-audit",
         "design", "marketing", "voice", "image", "video", "3d", "office", "web",
         "screen", "vault", "style", "read", "grep", "git", "status", "timeline",
         "pipeline", "bench", "mesh", "models", "sms", "call", "phone",
@@ -1503,8 +1522,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "logo":
         _print_banner(compact=args.compact, animate=not args.no_anim)
         return 0
+    if args.cmd in ("game", "hunt", "dino"):
+        game_mod.play_nalu_hunt(
+            endless_zen=bool(args.endless),
+            speed=float(args.speed),
+            demo_frames=int(args.demo or 0),
+        )
+        return 0
     if args.cmd == "ask":
         return cmd_ask(" ".join(args.prompt), deep_verify=args.verify, raw_json=args.json)
+    if args.cmd == "agent":
+        return cmd_agent(" ".join(args.task), auto_yes=args.yes)
     if args.cmd == "code":
         return cmd_code(
             " ".join(args.task),

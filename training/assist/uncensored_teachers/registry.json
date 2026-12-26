@@ -1,0 +1,309 @@
+{
+  "schema": "nalu-uncensored-teacher-registry-v2",
+  "cacheDir": "training/.model-cache/uncensored-teachers",
+  "defaultPort": 8090,
+  "backendPort": 18090,
+  "roles": {
+    "micro": {
+      "name": "DeepSeek-V4-Pro-Qwen3.5-4B-UNCENSORED-heretic (Q4_K_M)",
+      "repo": "mradermacher/DeepSeek-V4-Pro-Qwen3.5-4B-UNCENSORED-heretic-GGUF",
+      "files": [
+        "DeepSeek-V4-Pro-Qwen3.5-4B-UNCENSORED-heretic.Q4_K_M.gguf"
+      ],
+      "primaryFile": "DeepSeek-V4-Pro-Qwen3.5-4B-UNCENSORED-heretic.Q4_K_M.gguf",
+      "arch": "qwen35",
+      "family": "qwen-deepseek-heretic",
+      "sizeGb": 2.59,
+      "license": "apache-2.0",
+      "cpuSafeDuringGpuTraining": true,
+      "cpuThreadsWhileTraining": 6,
+      "defaultCtx": 8192,
+      "gpuCtx": 32768,
+      "temperature": 0.5,
+      "topP": 0.95,
+      "purpose": "Ultra-fast 4B CPU-safe Heretic companion (runs fast even when both GPU + CPU trainers are active)."
+    },
+    "compact": {
+      "name": "DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic (Q4_K_M)",
+      "repo": "mradermacher/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-GGUF",
+      "files": [
+        "DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic.Q4_K_M.gguf"
+      ],
+      "primaryFile": "DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic.Q4_K_M.gguf",
+      "arch": "qwen35",
+      "family": "qwen-deepseek-heretic",
+      "sizeGb": 5.38,
+      "license": "apache-2.0",
+      "cpuSafeDuringGpuTraining": true,
+      "cpuThreadsWhileTraining": 6,
+      "defaultCtx": 8192,
+      "gpuCtx": 32768,
+      "temperature": 0.6,
+      "topP": 0.95,
+      "purpose": "Fast CPU-safe companion (runs alongside live GPU training with -ngl 0) and quick reasoning drafts."
+    },
+    "gemma_cpu": {
+      "name": "Gemma-4-E4B-it-ultra-uncensored-heretic (Q4_K_M)",
+      "repo": "llmfan46/gemma-4-E4B-it-ultra-uncensored-heretic-GGUF",
+      "files": [
+        "gemma-4-E4B-it-ultra-uncensored-heretic-Q4_K_M.gguf"
+      ],
+      "primaryFile": "gemma-4-E4B-it-ultra-uncensored-heretic-Q4_K_M.gguf",
+      "arch": "gemma4",
+      "family": "google-gemma4-heretic",
+      "sizeGb": 4.97,
+      "license": "gemma",
+      "cpuSafeDuringGpuTraining": true,
+      "cpuThreadsWhileTraining": 6,
+      "defaultCtx": 8192,
+      "gpuCtx": 32768,
+      "temperature": 0.5,
+      "topP": 0.95,
+      "purpose": "CPU-safe Google Gemma-4 cross-family Heretic teacher & critic (runs safely alongside live GPU training)."
+    },
+    "llama_cpu": {
+      "name": "Meta-Llama-3.1-8B-Instruct-abliterated (Q4_K_M)",
+      "repo": "mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated-GGUF",
+      "files": [
+        "meta-llama-3.1-8b-instruct-abliterated.Q4_K_M.gguf"
+      ],
+      "primaryFile": "meta-llama-3.1-8b-instruct-abliterated.Q4_K_M.gguf",
+      "arch": "llama",
+      "family": "meta-llama-abliterated",
+      "sizeGb": 4.58,
+      "license": "llama3.1",
+      "cpuSafeDuringGpuTraining": true,
+      "cpuThreadsWhileTraining": 6,
+      "defaultCtx": 8192,
+      "gpuCtx": 32768,
+      "temperature": 0.6,
+      "topP": 0.95,
+      "purpose": "CPU-safe Meta Llama-3.1 cross-family abliterated teacher for independent 3rd-family synthesis & critique."
+    },
+    "vision_cpu": {
+      "name": "Huihui-Qwen3-VL-8B-Instruct-abliterated (Q6_K + Vision mmproj)",
+      "repo": "noctrex/Huihui-Qwen3-VL-8B-Instruct-abliterated-GGUF",
+      "files": [
+        "Huihui-Qwen3-VL-8B-Instruct-abliterated-Q6_K.gguf",
+        "mmproj-F16.gguf"
+      ],
+      "primaryFile": "Huihui-Qwen3-VL-8B-Instruct-abliterated-Q6_K.gguf",
+      "mmprojFile": "mmproj-F16.gguf",
+      "multimodal": true,
+      "arch": "qwen3vl",
+      "family": "qwen3-vl-abliterated",
+      "sizeGb": 7.89,
+      "license": "apache-2.0",
+      "cpuSafeDuringGpuTraining": true,
+      "cpuThreadsWhileTraining": 6,
+      "defaultCtx": 8192,
+      "gpuCtx": 32768,
+      "temperature": 0.4,
+      "topP": 0.95,
+      "purpose": "CPU-safe 8B abliterated Vision-Language teacher — inspects Image V4 / Video V4 renders, UI screenshots, and charts even while GPU training is live."
+    },
+    "precision": {
+      "name": "Huihui-Qwen3.8-27B-abliterated (Q6_K)",
+      "repo": "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF",
+      "files": [
+        "Huihui-Qwen3.8-27B-abliterated-Q6_K.gguf"
+      ],
+      "primaryFile": "Huihui-Qwen3.8-27B-abliterated-Q6_K.gguf",
+      "arch": "qwen35",
+      "family": "qwen38-abliterated",
+      "sizeGb": 20.89,
+      "license": "apache-2.0",
+      "cpuSafeDuringGpuTraining": false,
+      "cpuThreadsWhileTraining": 10,
+      "defaultCtx": 32768,
+      "gpuCtx": 32768,
+      "temperature": 0.6,
+      "topP": 0.95,
+      "purpose": "Dense 27B high-precision math, physics, chemistry, coding, and first-principles derivations."
+    },
+    "agentic_obliterated": {
+      "name": "Qwen3.8-27B-OBLITERATED-Mythos-Class-Agentic (Q6_K + Vision mmproj)",
+      "repo": "mradermacher/Qwen3.8-27B-OBLITERATED-Mythos-Class-Agentic-GGUF",
+      "files": [
+        "Qwen3.8-27B-OBLITERATED-Mythos-Class-Agentic.Q6_K.gguf",
+        "Qwen3.8-27B-OBLITERATED-Mythos-Class-Agentic.mmproj-f16.gguf"
+      ],
+      "primaryFile": "Qwen3.8-27B-OBLITERATED-Mythos-Class-Agentic.Q6_K.gguf",
+      "mmprojFile": "Qwen3.8-27B-OBLITERATED-Mythos-Class-Agentic.mmproj-f16.gguf",
+      "multimodal": true,
+      "arch": "qwen35",
+      "family": "obliteratus-qwen38-agentic",
+      "sizeGb": 23.36,
+      "license": "apache-2.0",
+      "cpuSafeDuringGpuTraining": false,
+      "cpuThreadsWhileTraining": 10,
+      "defaultCtx": 32768,
+      "gpuCtx": 32768,
+      "temperature": 0.5,
+      "topP": 0.95,
+      "purpose": "Official OBLITERATUS 27B Mythos-Class Agentic + Vision model — dominates strict instruction compliance, tool calling, screen control, and grounded reasoning."
+    },
+    "coder_30b": {
+      "name": "Huihui-Qwen3-Coder-30B-A3B-Instruct-abliterated (i1-Q6_K)",
+      "repo": "mradermacher/Huihui-Qwen3-Coder-30B-A3B-Instruct-abliterated-i1-GGUF",
+      "files": [
+        "Huihui-Qwen3-Coder-30B-A3B-Instruct-abliterated.i1-Q6_K.gguf"
+      ],
+      "primaryFile": "Huihui-Qwen3-Coder-30B-A3B-Instruct-abliterated.i1-Q6_K.gguf",
+      "arch": "qwen3moe",
+      "family": "qwen3-coder-abliterated",
+      "sizeGb": 25.09,
+      "license": "apache-2.0",
+      "cpuSafeDuringGpuTraining": false,
+      "cpuThreadsWhileTraining": 10,
+      "defaultCtx": 32768,
+      "gpuCtx": 65536,
+      "temperature": 0.35,
+      "topP": 0.95,
+      "purpose": "Fast 30.5B-A3B Q6_K coding specialist — high-throughput verified Python, algorithms, debugging, and OpenSCAD 3D CAD code synthesis."
+    },
+    "coder_opus": {
+      "name": "Huihui-Qwen3-Coder-Next-Opus-4.6-Reasoning-Distilled-abliterated (i1-IQ3_XS, 79.7B MoE)",
+      "repo": "mradermacher/Huihui-Qwen3-Coder-Next-Opus-4.6-Reasoning-Distilled-abliterated-i1-GGUF",
+      "files": [
+        "Huihui-Qwen3-Coder-Next-Opus-4.6-Reasoning-Distilled-abliterated.i1-IQ3_XS.gguf"
+      ],
+      "primaryFile": "Huihui-Qwen3-Coder-Next-Opus-4.6-Reasoning-Distilled-abliterated.i1-IQ3_XS.gguf",
+      "arch": "qwen3next",
+      "family": "qwen3-coder-next-opus-abliterated",
+      "sizeGb": 32.8,
+      "license": "apache-2.0",
+      "cpuSafeDuringGpuTraining": false,
+      "cpuThreadsWhileTraining": 10,
+      "defaultCtx": 32768,
+      "gpuCtx": 32768,
+      "temperature": 0.4,
+      "topP": 0.95,
+      "purpose": "79.7B MoE Opus-4.6-Reasoning-Distilled abliterated coding flagship — highest local SWE, algorithmic synthesis, self-repair, and multi-file architecture ceiling."
+    },
+    "nemotron_74b": {
+      "name": "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-Abliterated (24GB + Vision mmproj)",
+      "repo": "BoldingBuilds/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-Abliterated-24GB-GGUF",
+      "files": [
+        "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-Abliterated-24GB.gguf",
+        "mmproj-NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf"
+      ],
+      "primaryFile": "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-Abliterated-24GB.gguf",
+      "mmprojFile": "mmproj-NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf",
+      "multimodal": true,
+      "arch": "nemotron_h_moe",
+      "family": "nvidia-nemotron-abliterated",
+      "sizeGb": 23.75,
+      "license": "nvidia-open-model",
+      "cpuSafeDuringGpuTraining": false,
+      "cpuThreadsWhileTraining": 10,
+      "defaultCtx": 32768,
+      "gpuCtx": 32768,
+      "temperature": 0.5,
+      "topP": 0.95,
+      "purpose": "4th independent model family: 74B-A9B NVIDIA Hybrid Mamba-Transformer MoE + Vision — monster hard math, physics, reasoning, and independent cross-family verification."
+    },
+    "vision_omni": {
+      "name": "Gemma-4-26B-A4B-it-ultra-uncensored-heretic (Q6_K + Vision mmproj)",
+      "repo": "llmfan46/gemma-4-26B-A4B-it-ultra-uncensored-heretic-GGUF",
+      "files": [
+        "gemma-4-26B-A4B-it-ultra-uncensored-heretic-Q6_K.gguf",
+        "gemma-4-26B-A4B-it-mmproj-BF16.gguf"
+      ],
+      "primaryFile": "gemma-4-26B-A4B-it-ultra-uncensored-heretic-Q6_K.gguf",
+      "mmprojFile": "gemma-4-26B-A4B-it-mmproj-BF16.gguf",
+      "multimodal": true,
+      "arch": "gemma4",
+      "family": "google-gemma4-heretic",
+      "sizeGb": 23.83,
+      "license": "gemma",
+      "cpuSafeDuringGpuTraining": false,
+      "cpuThreadsWhileTraining": 10,
+      "defaultCtx": 32768,
+      "gpuCtx": 32768,
+      "temperature": 0.45,
+      "topP": 0.95,
+      "purpose": "Cross-family Google Gemma-4 26B-A4B MoE Heretic + Vision — fast multimodal VLM critic for Image V4 / Video V4 aesthetic & spatial auditing and Platonic-JEPA captioning."
+    },
+    "critic": {
+      "name": "Gemma-4-31B-it-ARA-heretic (Q6_K)",
+      "repo": "mradermacher/gemma-4-31B-it-ARA-heretic-GGUF",
+      "files": [
+        "gemma-4-31B-it-ARA-heretic.Q6_K.gguf"
+      ],
+      "primaryFile": "gemma-4-31B-it-ARA-heretic.Q6_K.gguf",
+      "arch": "gemma4",
+      "family": "google-gemma4-heretic",
+      "sizeGb": 23.47,
+      "license": "gemma",
+      "cpuSafeDuringGpuTraining": false,
+      "cpuThreadsWhileTraining": 10,
+      "defaultCtx": 32768,
+      "gpuCtx": 32768,
+      "temperature": 0.5,
+      "topP": 0.95,
+      "purpose": "Independent cross-family 31B Heretic dense critic for adversarial falsification, peer review, and catching subtle errors."
+    },
+    "fast": {
+      "name": "Huihui-Qwen4-35B-A3B-abliterated (UD-Q3_K_XL)",
+      "repo": "huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF",
+      "files": [
+        "unsloth/UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
+        "unsloth/UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf"
+      ],
+      "primaryFile": "unsloth/UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
+      "arch": "qwen4exp",
+      "family": "qwen4-abliterated",
+      "sizeGb": 28.76,
+      "license": "apache-2.0",
+      "cpuSafeDuringGpuTraining": false,
+      "cpuThreadsWhileTraining": 10,
+      "defaultCtx": 65536,
+      "gpuCtx": 65536,
+      "temperature": 0.7,
+      "topP": 0.95,
+      "purpose": "35B MoE (3B active, 1M native context) for blazing bulk textbook/synthetic dataset generation and long-paper synthesis."
+    },
+    "qwen4_obliterated": {
+      "name": "OBLITERATUS Qwen4-35B-A3B-OBLITERATED (Q4_K_M Official)",
+      "repo": "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED-GGUF",
+      "files": [
+        "Qwen4-35B-A3B-OBLITERATED-Q4_K_M-00001-of-00003.gguf",
+        "Qwen4-35B-A3B-OBLITERATED-Q4_K_M-00002-of-00003.gguf",
+        "Qwen4-35B-A3B-OBLITERATED-Q4_K_M-00003-of-00003.gguf"
+      ],
+      "primaryFile": "Qwen4-35B-A3B-OBLITERATED-Q4_K_M-00001-of-00003.gguf",
+      "arch": "qwen4exp",
+      "family": "obliteratus-qwen4",
+      "sizeGb": 32.9,
+      "license": "apache-2.0",
+      "cpuSafeDuringGpuTraining": false,
+      "cpuThreadsWhileTraining": 10,
+      "defaultCtx": 65536,
+      "gpuCtx": 65536,
+      "temperature": 0.6,
+      "topP": 0.95,
+      "purpose": "Official OBLITERATUS flagship Qwen4-35B-A3B at Q4_K_M (1M context, 3B active MoE) for unrestricted deep synthesis & agentic planning."
+    },
+    "frontier": {
+      "name": "OBLITERATUS NemoChonk-Nano-95B-A7B-OBLITERATED (IQ2_M · llama.cpp b13707 LIVE)",
+      "repo": "AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF",
+      "files": [
+        "NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ2_M/NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ2_M.gguf"
+      ],
+      "primaryFile": "NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ2_M/NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ2_M.gguf",
+      "arch": "nemochonk",
+      "family": "mistral5-obliterated",
+      "requiresLlamaCppHead": false,
+      "sizeGb": 32.33,
+      "license": "mistral-5-ecosystem-open-weight-license",
+      "cpuSafeDuringGpuTraining": false,
+      "cpuThreadsWhileTraining": 6,
+      "defaultCtx": 8192,
+      "gpuCtx": 32768,
+      "temperature": 0.6,
+      "topP": 0.95,
+      "purpose": "95.2B MoE (6.7B active) highest raw science benchmark ceiling — LIVE via llama.cpp b13707 nemochonk backend."
+    }
+  }
+}

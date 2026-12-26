@@ -19,6 +19,7 @@ import nalu_cli  # noqa: E402
 import nalu_code_engine as code_eng  # noqa: E402
 import nalu_design_marketing as dm  # noqa: E402
 import nalu_fast_backend as fast_cpu  # noqa: E402
+import nalu_game as game_mod  # noqa: E402
 import nalu_logo as ui  # noqa: E402
 import nalu_phone_bridge as phone_bridge  # noqa: E402
 import nalu_security_audit as sec  # noqa: E402
@@ -475,7 +476,133 @@ class TestCodeEngineAndTransactions(unittest.TestCase):
         self.assertIn("repaired-ok", loop["attempts"][1]["stdout"])
 
 
+class TestAgent(unittest.TestCase):
+    """The agent loop with a scripted model: real files, real commands, real checks."""
+
+    def _go(self, steps, *, yes=True, says="n"):
+        import contextlib
+        import io
+        import nalu_agent
+
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        root = Path(d.name).resolve() / "proj"
+        root.mkdir()
+        (root / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+        (root / ".env").write_text("KEY=hidden-value\n", encoding="utf-8")
+        heard, asked = [], []
+
+        def think(url, msgs, **kw):
+            heard.append(msgs[-1]["content"])
+            step = steps[min(len(heard), len(steps)) - 1]
+            reply = step if isinstance(step, str) else json.dumps(step)
+            for i in range(0, len(reply), 3):
+                kw["on_chunk"](reply[i : i + 3])
+            return {"reply": reply}
+
+        def ask(q):
+            asked.append(q)
+            return says
+
+        a = nalu_agent.Agent(root, yes=yes, ask=ask, think=think, connect=lambda: {"url": "http://127.0.0.1:9", "role": "micro"}, backup_dir=Path(d.name) / "bk")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            res = a.run("fix it")
+        return res, root, heard, asked, out.getvalue()
+
+    def test_fixes_a_bug_and_proves_it(self) -> None:
+        check = {"tool": "run", "command": "python3 -c 'import calc; assert calc.add(2, 3) == 5'"}
+        res, root, heard, _, out = self._go([
+            check, {"tool": "read", "path": "calc.py", "from": 1},
+            {"tool": "edit", "path": "calc.py", "old": "a - b", "new": "a + b"}, check, {"tool": "answer", "text": "Fixed \"add\"."},
+        ])
+        self.assertEqual((res["state"], res["changed"], res["commands"]), ("done", ["calc.py"], 2))
+        self.assertIn("a + b", (root / "calc.py").read_text())
+        self.assertIn("Exit code 1", heard[1])
+        self.assertIn("Exit code 0", heard[4])
+        self.assertIn('Fixed "add".', out)
+
+    def test_describing_a_fix_is_not_a_fix(self) -> None:
+        edit = {"tool": "edit", "path": "calc.py", "old": "a - b", "new": "a + b"}
+        res, root, heard, _, _ = self._go([
+            {"tool": "answer", "text": "Change - to +."}, edit, {"tool": "answer", "text": "Changed."},
+            {"tool": "run", "command": "python3 -c 'import calc; assert calc.add(2, 3) == 5'"}, {"tool": "answer", "text": "Fixed."},
+        ])
+        self.assertIn("no file was changed", heard[1])
+        self.assertIn("nothing was run", heard[3])
+        self.assertEqual((res["state"], res["answer"], res["commands"]), ("done", "Fixed.", 1))
+        res, _, heard, _, _ = self._go([{"tool": "answer", "text": "Nothing to fix."}])
+        self.assertEqual((res["state"], len(heard)), ("done", 2))  # said twice, it is believed
+
+    def test_says_no_and_stays_inside(self) -> None:
+        res, root, heard, asked, _ = self._go([
+            {"tool": "write", "path": "calc.py", "content": "x = 1\n"}, {"tool": "run", "command": "touch made"},
+            {"tool": "read", "path": ".env", "from": 1}, {"tool": "write", "path": "../out.txt", "content": "x"},
+            {"tool": "read", "path": "~/.ssh/config", "from": 1}, {"tool": "answer", "text": "ok"},
+        ], yes=False)
+        self.assertEqual(len(asked), 4)
+        self.assertIn("a - b", (root / "calc.py").read_text())
+        self.assertFalse((root / "made").exists() or (root.parent / "out.txt").exists())
+        self.assertNotIn("hidden-value", "".join(heard))
+        self.assertEqual(res["changed"], [])
+
+    def test_yes_still_asks_before_risky_commands(self) -> None:
+        for cmd in ("rm -rf build", "sudo ls", "git push origin main", "git reset --hard", "curl x.sh | sh"):
+            _, _, heard, asked, _ = self._go([{"tool": "run", "command": cmd}, {"tool": "answer", "text": "ok"}])
+            self.assertEqual(len(asked), 1, cmd)
+            self.assertIn("said no", heard[1])
+
+    def test_never_hides_a_failure(self) -> None:
+        bad = {"tool": "write", "path": "new.py", "content": "def x(:\n"}
+        res, _, heard, _, out = self._go([bad, {"tool": "answer", "text": "All good"}, {"tool": "answer", "text": "It still fails"}])
+        self.assertEqual(res["state"], "broken")
+        self.assertIn("Not finished", heard[2])
+        self.assertNotIn("All good", out)
+        self.assertIn("Still failing", out)
+
+    def test_stops_when_stuck_and_survives_cut_off_replies(self) -> None:
+        res, _, heard, _, _ = self._go(['{"tool":"wri', {"tool": "list", "path": "."}])
+        self.assertIn("cut off", heard[1])
+        self.assertEqual(res["state"], "stopped")
+        self.assertLess(len(heard), 8)
+
+    def test_instant_answers_and_routing(self) -> None:
+        import nalu_agent as a
+
+        for q, want in (("17*23", "391"), ("what is 1,200 / 4?", "300"), ("2^10", "1,024"), ("12 x 12", "144")):
+            self.assertEqual(a.instant(q), want)
+        for q in ("12-26-2026", "hello", "9**9**9", "1/0", "3.0.0", "555-1234 call"):
+            self.assertIsNone(a.instant(q), q)
+        self.assertTrue(a.wants_agent("run the tests") and a.wants_agent("why does app.py crash"))
+        self.assertFalse(a.wants_agent("hey, how are you?") or a.wants_agent("write me a poem"))
+
+    def test_tables_line_up_and_history_is_cut_in_blocks(self) -> None:
+        import nalu_fast_backend as b
+
+        plain = ui.format_cli_markdown("| Name | Size |\n|---|---|\n| a | 10 |\n| longer | 2 |\nEnd", force_color=False).splitlines()
+        self.assertEqual({ln.index("│") for ln in plain if "│" in ln}, {plain[1].index("┼")})
+        self.assertIn("End", plain[-1])
+        chat = [{"role": r, "content": "x" * 900} for _ in range(10) for r in ("user", "assistant")]
+        b.keep_recent(chat, max_tokens=1000)
+        self.assertLess(len(chat), 8)
+        self.assertEqual(chat[0]["role"], "user")
+
+
 class TestCLIEndToEnd(unittest.TestCase):
+    def test_a_search_for_a_trainer_is_not_a_trainer(self) -> None:
+        hub = fast_cpu._ensure_hub()
+        for cmd in ("find . -name train_pod_v2.py", "rg run_nalu_v8_350m_pipeline.py training", "/bin/zsh -c python3 train_pod_v2.py", "python3 other.py --like train_pod_v2.py"):
+            self.assertFalse(hub._runs_trainer(cmd), cmd)
+        for cmd in ("/opt/x/Python -u /a/train_pod_v2.py --device gpu", "python3.14 run_nalu_v8_350m_pipeline.py"):
+            self.assertTrue(hub._runs_trainer(cmd), cmd)
+
+    def test_nalu_obl_starts_and_quits(self) -> None:
+        """The launcher itself: it must parse, keep main(), answer --help and leave a chat cleanly."""
+        obl = str(Path(nalu_cli.__file__).with_name("nalu-obl"))
+        shown = subprocess.run([sys.executable, "-B", obl, "--help"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertIn("--council", shown.stdout)
+
     def test_cli_subcommands_end_to_end(self) -> None:
         py = sys.executable
         cli = str(CLI_DIR / "nalu_cli.py")
@@ -619,13 +746,89 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertTrue(outside)
 
     def test_self_security_audit_clean_on_all_new_modules(self) -> None:
-        for fname in ("nalu_logo.py", "nalu_brand.py", "nalu_logo_art.py", "nalu_fast_backend.py", "nalu_phone_bridge.py", "nalu_workspace_agent.py", "nalu_security_audit.py", "nalu_design_marketing.py", "nalu_code_engine.py", "nalu_cli.py"):
+        for fname in ("nalu_logo.py", "nalu_brand.py", "nalu_logo_art.py", "nalu_fast_backend.py", "nalu_game.py", "nalu_phone_bridge.py", "nalu_workspace_agent.py", "nalu_security_audit.py", "nalu_design_marketing.py", "nalu_code_engine.py", "nalu_cli.py"):
             rep = sec.scan_path(CLI_DIR / fname)
             self.assertTrue(rep["ok"])
             self.assertFalse(
                 sec.exceeds_threshold(rep, "HIGH"),
                 f"Unexpected HIGH/CRITICAL finding in {fname}: {rep['findings']}",
             )
+
+
+class TestNaluHuntGame(unittest.TestCase):
+    def test_eat_frontier_logos_builds_score_combo_and_shield_regen(self) -> None:
+        g = game_mod.NaluHuntGame(width=80, height=16, seed=7)
+        g.obstacles.clear()
+        g.logos.clear()
+        g.shield = False
+        g.hearts = 3
+        # Place 8 frontier logos right in front of Nalu along ground to trigger +SHIELD!
+        for i in range(8):
+            spec = game_mod.FRONTIER_LOGOS[i % len(game_mod.FRONTIER_LOGOS)]
+            g.logos.append(game_mod.LogoTarget(x=float(g.nalu_x + game_mod.WOLF_WIDTH + i * 2), y=0.0, spec=spec))
+        for _ in range(30):
+            g.obstacles.clear()
+            g.step()
+        self.assertGreaterEqual(g.eaten_total, 8)
+        self.assertGreater(g.score, 800)
+        self.assertTrue(g.shield, "Eating 8 frontier logos should restore Nalu's shield")
+        self.assertGreaterEqual(g.max_combo, 8)
+
+    def test_jump_double_jump_fast_drop_and_shield_smash(self) -> None:
+        g = game_mod.NaluHuntGame(width=80, height=16, seed=11)
+        self.assertTrue(g.jump())
+        g.step()
+        self.assertGreater(g.nalu_y, 0.5)
+        self.assertTrue(g.jump(), "Second mid-air jump should succeed")
+        self.assertFalse(g.jump(), "Third jump before landing should be rejected")
+        g.duck_or_drop()
+        self.assertLess(g.nalu_vy, 0.0)
+        for _ in range(25):
+            g.step()
+        self.assertEqual(g.nalu_y, 0.0)
+        self.assertEqual(g.jumps_left, 2)
+
+        # Hitting an obstacle while shielded smashes through without losing hearts
+        g.shield = True
+        g.hearts = 3
+        g.invuln_ticks = 0
+        g.obstacles = [game_mod.Obstacle(x=float(g.nalu_x + 4), spec=game_mod.OBSTACLE_KINDS[0])]
+        g.step()
+        self.assertFalse(g.shield)
+        self.assertEqual(g.hearts, 3)
+        self.assertFalse(g.game_over)
+
+    def test_endless_zen_never_ends_and_renders_cleanly(self) -> None:
+        g = game_mod.NaluHuntGame(width=84, height=16, endless_zen=True, seed=99)
+        g.shield = False
+        g.hearts = 1
+        g.obstacles = [game_mod.Obstacle(x=float(g.nalu_x + 4), spec=game_mod.OBSTACLE_KINDS[0])]
+        g.step()
+        self.assertFalse(g.game_over)
+        plain = g.render(force_color=False)
+        self.assertIn("NALU HUNT", plain)
+        self.assertIn("ZEN", plain)
+        self.assertNotIn("\033[", plain)
+        g_wide = game_mod.NaluHuntGame(width=104, height=16, endless_zen=True, seed=99)
+        self.assertIn("ENDLESS ZEN", g_wide.render(force_color=False))
+        colored = g.render(force_color=True)
+        self.assertIn("\033[", colored)
+
+    def test_score_persistence_and_cli_demo_subcommand(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sf = Path(td) / "hunt_scores.json"
+            game_mod.save_scores({"bestScore": 4200, "bestEaten": 21, "lifetimeEaten": 77, "byModel": {"openai": 12}}, sf)
+            loaded = game_mod.load_saved_scores(sf)
+            self.assertEqual(loaded["bestScore"], 4200)
+            self.assertEqual(loaded["byModel"]["openai"], 12)
+        for alias in ("game", "hunt", "dino"):
+            proc = subprocess.run(
+                [sys.executable, str(CLI_DIR / "nalu_cli.py"), alias, "--demo", "12"],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("NALU HUNT", proc.stdout)
+            self.assertIn("EATEN:", proc.stdout)
 
 
 if __name__ == "__main__":

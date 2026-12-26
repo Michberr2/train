@@ -5,6 +5,7 @@ Zero external dependencies. Respects NO_COLOR, NALU_NO_ANIM, NALU_THEME (light o
 """
 from __future__ import annotations
 
+import copy
 import os
 import re
 import select
@@ -728,6 +729,7 @@ class ReplyFormatter:
         self._lang: str | None = None  # the language of the code block being read, None outside one
         self._pending = ""
         self._blank = True
+        self._table: list[list[str]] = []
 
     def _t(self, name: str, text: str, *, bold_on: bool = False) -> str:
         return tone(name, text, bold_on=bold_on, force_color=self._color)
@@ -740,8 +742,37 @@ class ReplyFormatter:
         self._lang = None
         return "  " + self._t("line", "╰" + "─" * (self._room - 1))
 
+    def _grid(self) -> list[str]:
+        """The table read so far, with its columns lined up and long cells wrapped."""
+        rows, self._table = self._table, []
+        if not rows:
+            return []
+        many = max(len(r) for r in rows)
+        cells = [[self._inline(c) for c in r + [""] * (many - len(r))] for r in rows]
+        size = lambda s: len(_ANSI_RE.sub("", s))  # noqa: E731
+        wide = [max(3, *(size(r[i]) for r in cells)) for i in range(many)]
+        while sum(wide) + 3 * (many - 1) > self._room and max(wide) > 8:
+            wide[wide.index(max(wide))] -= 1
+        out = []
+        for n, r in enumerate(cells):
+            parts = [_wrap(c, w) for c, w in zip(r, wide)]
+            for k in range(max(map(len, parts))):
+                bits = [p[k] if k < len(p) else "" for p in parts]
+                if n == 0:
+                    bits = [self._t("ink", _ANSI_RE.sub("", b), bold_on=True) if b else b for b in bits]
+                out.append("  " + self._t("line", " │ ").join(b + " " * max(0, w - size(b)) for b, w in zip(bits, wide)).rstrip())
+            if n == 0:
+                out.append("  " + self._t("line", "─┼─".join("─" * w for w in wide)))
+        return out
+
     def line(self, raw: str) -> list[str]:
-        out = self._line(raw)
+        row = raw.strip()
+        if self._lang is None and row.startswith("|") and row.count("|") > 1:
+            cells = [c.strip() for c in sanitize_terminal_text(row).strip("|").split("|")]
+            if not all(re.fullmatch(r":?-+:?", c) for c in cells):
+                self._table.append(cells)
+            return []
+        out = self._grid() + self._line(raw)
         if out:
             self._blank = not out[-1]
         return out
@@ -784,10 +815,55 @@ class ReplyFormatter:
     def finish(self) -> str:
         """Whatever is left once the reply ends, closing a code block that was cut short."""
         left, self._pending = self._pending, ""
-        rows = self.line(left) if left else []
+        rows = (self.line(left) if left else []) + self._grid()
         if self._lang is not None:
             rows.append(self._close())
         return "".join(ln + "\n" for ln in rows)
+
+
+class LiveReply:
+    """Shows a reply word by word. The orb turns until the first word, and each line gets its final look as it completes."""
+
+    def __init__(self, label: str = "Thinking") -> None:
+        self._spin = ShootingStarSpinner(label)
+        self._fmt = ReplyFormatter()
+        self._rows = 0  # rows of the unfinished line now on screen
+        self.opened = False
+
+    def __enter__(self) -> "LiveReply":
+        self._spin.__enter__()
+        return self
+
+    def _unfinished(self) -> list[str]:
+        raw = self._fmt._pending
+        if not raw.strip() or raw.lstrip().startswith(("`", "|")):
+            return []
+        peek = copy.copy(self._fmt)
+        peek._table = []
+        if peek._lang is not None:
+            raw = raw[: max(8, term_width() - 6)]  # one row, so it can be taken back
+        return peek.line(raw)[-6:]
+
+    def _draw(self, done: str) -> None:
+        back = (f"\033[{self._rows - 1}A" if self._rows > 1 else "") + ("\r\033[J" if self._rows else "")
+        tail = self._unfinished() if is_tty() else []
+        if not (done or tail or back):
+            return
+        if not self.opened:
+            self.opened = True
+            self._spin.stop()
+            done = "\n" + done
+        self._rows = len(tail)
+        body = back + done + "\n".join(tail)
+        sys.stdout.write(f"\033[?2026h{body}\033[?2026l" if is_tty() else body)
+        sys.stdout.flush()
+
+    def feed(self, piece: str) -> None:
+        self._draw(self._fmt.feed(piece))
+
+    def __exit__(self, *_exc: Any) -> None:
+        self._spin.stop()
+        self._draw(self._fmt.finish())
 
 
 def format_cli_markdown(text: str, *, force_color: bool | None = None) -> str:

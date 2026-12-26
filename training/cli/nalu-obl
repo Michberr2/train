@@ -43,6 +43,7 @@ for _p in (str(CLI_DIR), str(TEACHERS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import nalu_agent as agent  # noqa: E402
 import nalu_code_engine as code_eng  # noqa: E402
 import nalu_fast_backend as fast_cpu  # noqa: E402
 import nalu_logo as ui  # noqa: E402
@@ -236,6 +237,18 @@ def _maybe_apply_reply(prompt: str, reply: str, active_dir: Path, *, force_apply
     _print_apply_summary(rep)
 
 
+QUICK_ROLES = ("micro", "gemma_cpu", "llama_cpu", "compact")
+
+
+def pick_role(reg: dict[str, Any], prompt: str, *, requested: str, gpu_busy: bool, force_gpu: bool, image: bool = False) -> str:
+    """The warm model unless another was asked for: loading a 30 GB one takes minutes and used to look like no answer."""
+    if requested == "auto" and not image:
+        for quick in QUICK_ROLES:
+            if quick in reg["roles"] and hub.is_role_downloaded(reg, quick):
+                return quick
+    return hub.auto_pick_role(reg, prompt, requested=requested, gpu_busy=gpu_busy, force_gpu=force_gpu)[0]
+
+
 def run_interactive(
     reg: dict[str, Any],
     *,
@@ -248,7 +261,7 @@ def run_interactive(
     backend_port: int = 18092,
 ) -> int:
     print_model_table(reg)
-    print(ui.entry("Commands", "/models  /use <role>  /cd <folder>  /pwd  /apply [dir]  /undo  /council <prompt>  /image <file> <prompt>  /think  /raw  /clear  /quit"))
+    print(ui.entry("Commands", "/agent <task>  /models  /use <role>  /cd <folder>  /pwd  /apply [dir]  /undo  /council <prompt>  /image <file> <prompt>  /think  /raw  /clear  /quit"))
     print(ui.entry("Folder", f"{Path.cwd()}  (can build & edit files here or in any folder on your Mac)"))
     print(ui.entry("New line", "Alt+Enter or Ctrl+J") + "\n")
 
@@ -259,15 +272,15 @@ def run_interactive(
 
     manager = hub.LlamaBackendManager(reg, backend_port=chosen_port, force_gpu=force_gpu)
     role = initial_role
-    active_resolved, _ = hub.auto_pick_role(reg, "hello", requested=role, gpu_busy=gpu_busy, force_gpu=force_gpu)
+    active_resolved = pick_role(reg, "hello", requested=role, gpu_busy=gpu_busy, force_gpu=force_gpu)
     history: list[dict[str, Any]] = []
     closed = threading.Event()
 
     if sys.stdin.isatty():
         def _prewarm() -> None:
             try:
-                if gpu_busy and not force_gpu and no_think:
-                    fast_cpu.ensure_warm_cpu_server(role=role, reasoning_budget=0)
+                if active_resolved in QUICK_ROLES and not force_gpu:
+                    fast_cpu.ensure_warm_cpu_server(role=active_resolved, reasoning_budget=0)
                 else:
                     rb_warm = 0 if no_think else max(256, max_tokens // 2)
                     if not closed.is_set():
@@ -287,7 +300,7 @@ def run_interactive(
     signal.signal(signal.SIGTERM, lambda *_: (_cleanup(), sys.exit(0)))
 
     obl_completer = [
-        "/models", "/list", "/status", "/use", "/cd", "/pwd", "/apply", "/undo",
+        "/agent", "/models", "/list", "/status", "/use", "/cd", "/pwd", "/apply", "/undo",
         "/council", "/image", "/think", "/raw", "/clear", "/quit",
     ]
     prompt_history: list[str] = []
@@ -412,64 +425,65 @@ def run_interactive(
                 print(_c(f"Error: {exc}", RED))
                 continue
 
+            quick = agent.instant(prompt_text) if img_path is None else None
+            if quick is not None:
+                print(f"\n  {_c(quick, BOLD)}\n")
+                continue
+            told = user_in[len("/agent "):].strip() if user_in.startswith("/agent ") else ""
+            if img_path is None and (told or agent.wants_agent(prompt_text)):
+                task = told or prompt_text
+
+                def _connect() -> dict[str, Any]:
+                    pick = pick_role(reg, task, requested=role, gpu_busy=gpu_busy, force_gpu=force_gpu)
+                    if role == "auto" and not force_gpu:
+                        return fast_cpu.agent_server()
+                    if pick in QUICK_ROLES and not force_gpu:
+                        return fast_cpu.ensure_warm_cpu_server(role=pick, reasoning_budget=0)
+                    return {"url": manager.ensure_role(pick, reasoning_budget=0)[0], "role": pick}
+
+                res = agent.run_task(task, before=history, connect=_connect)
+                last_reply = res.get("answer") or ""
+                if last_reply:
+                    history.extend(({"role": "user", "content": task}, {"role": "assistant", "content": last_reply}))
+                continue
+
+            fast_cpu.keep_recent(history, max_tokens=max_tokens)
             history.append(msg_obj)
             pick_prompt = f"image {prompt_text}" if img_path else prompt_text
-            resolved_now, _ = hub.auto_pick_role(reg, pick_prompt, requested=role, gpu_busy=gpu_busy, force_gpu=force_gpu)
+            resolved_now = pick_role(reg, pick_prompt, requested=role, gpu_busy=gpu_busy, force_gpu=force_gpu, image=bool(img_path))
             active_resolved = resolved_now
             want_write = ws_agent.prompt_requests_workspace_action(prompt_text)
             if want_write:
                 target_dir, _ = ws_agent.detect_target_directory(prompt_text, Path.cwd())
                 ws_sys = ws_agent.build_workspace_system_instruction(target_dir, prompt_text, include_nalu_persona=False)
-                send_msgs: list[dict[str, Any]] = [{"role": "system", "content": ws_sys}, *history[-12:]]
+                send_msgs: list[dict[str, Any]] = [{"role": "system", "content": ws_sys}, *history]
                 eff_max_tokens = max(max_tokens, 2048)
             else:
                 send_msgs = (
-                    list(history[-12:])
+                    list(history)
                     if raw_mode
-                    else [{"role": "system", "content": _obliterated_system_prompt(reg, resolved_now)}, *history[-12:]]
+                    else [{"role": "system", "content": _obliterated_system_prompt(reg, resolved_now)}, *history]
                 )
                 eff_max_tokens = max_tokens
 
-            rb = 0 if no_think else max(256, eff_max_tokens // 2)
-            use_fast_warm = bool(
-                gpu_busy and not force_gpu and img_path is None and rb == 0
-                and resolved_now in ("micro", "gemma_cpu", "llama_cpu", "compact")
-            )
+            rb = max(256, eff_max_tokens // 2) if show_think and not no_think else 0
+            use_fast_warm = bool(not force_gpu and img_path is None and rb == 0 and resolved_now in QUICK_ROLES)
             if use_fast_warm:
                 try:
                     streamed_live = ui.is_tty()
-                    with ui.ShootingStarSpinner(f"{resolved_now} thinking (obliterated · cpu)") as spin:
+                    with ui.LiveReply(f"{resolved_now} thinking (obliterated)") as live:
                         srv = fast_cpu.ensure_warm_cpu_server(role=resolved_now, reasoning_budget=0)
-
-                        live = ui.ReplyFormatter()
-                        opened = False
-
-                        def _on_chunk(piece: str) -> None:
-                            # The orb turns until the first whole line is ready, then the reply takes its place.
-                            nonlocal opened
-                            ready = live.feed(piece)
-                            if ready:
-                                if not opened:
-                                    opened = True
-                                    spin.stop()
-                                    ready = "\n" + ready
-                                sys.stdout.write(ready)
-                                sys.stdout.flush()
-
                         fres = fast_cpu.stream_chat_completion(
                             srv["url"],
                             send_msgs,
                             role=srv["role"],
                             max_tokens=eff_max_tokens,
                             show_think=show_think,
-                            on_chunk=_on_chunk if streamed_live else None,
+                            on_chunk=live.feed if streamed_live else None,
                         )
                     clean = str(fres["reply"])
                     last_reply = clean
-                    if streamed_live:
-                        sys.stdout.write(("" if opened else "\n") + live.finish())
-                        sys.stdout.flush()
-                    else:
+                    if not streamed_live:
                         print(clean, flush=True)
                     model_name = (reg["roles"].get(srv["role"]) or {}).get("name", srv["role"])
                     print(_c(f"\n  [{srv['role']} · {model_name} · first token {fres['ttftSec']}s · total {fres['elapsedSec']}s]\n", DIM))
@@ -571,9 +585,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if prompt_str:
         gpu_busy = bool(hub.find_active_gpu_trainers()) and not args.force_gpu
-        fast_no_think = args.no_think or (gpu_busy and not args.show_think)
+        fast_no_think = args.no_think or not args.show_think
         pick_prompt = f"image {prompt_str}" if args.image else prompt_str
-        resolved_role, _ = hub.auto_pick_role(reg, pick_prompt, requested=args.role, gpu_busy=gpu_busy, force_gpu=args.force_gpu)
+        resolved_role = pick_role(reg, pick_prompt, requested=args.role, gpu_busy=gpu_busy, force_gpu=args.force_gpu, image=bool(args.image))
         want_write = ws_agent.prompt_requests_workspace_action(prompt_str)
         msgs: list[dict[str, Any]] = []
         if want_write:
@@ -587,43 +601,24 @@ def main(argv: list[str] | None = None) -> int:
         msgs.append(build_user_message(prompt_str, args.image))
 
         if (
-            gpu_busy and not args.force_gpu and args.image is None and fast_no_think
-            and resolved_role in ("micro", "gemma_cpu", "llama_cpu", "compact")
+            not args.force_gpu and args.image is None and fast_no_think
+            and resolved_role in QUICK_ROLES
         ):
             streamed_live = ui.is_tty()
-            with ui.ShootingStarSpinner(f"{resolved_role} thinking (obliterated · cpu)") as spin:
+            with ui.LiveReply(f"{resolved_role} thinking (obliterated)") as live:
                 srv = fast_cpu.ensure_warm_cpu_server(role=resolved_role, reasoning_budget=0)
-
-                live = ui.ReplyFormatter()
-                opened = False
-
-                def _on_chunk(piece: str) -> None:
-                    # The orb turns until the first whole line is ready, then the reply takes its place.
-                    nonlocal opened
-                    ready = live.feed(piece)
-                    if ready:
-                        if not opened:
-                            opened = True
-                            spin.stop()
-                            ready = "\n" + ready
-                        sys.stdout.write(ready)
-                        sys.stdout.flush()
-
                 fres = fast_cpu.stream_chat_completion(
                     srv["url"],
                     msgs,
                     role=srv["role"],
                     max_tokens=eff_max,
                     show_think=args.show_think,
-                    on_chunk=_on_chunk if streamed_live else None,
+                    on_chunk=live.feed if streamed_live else None,
                 )
-            if streamed_live:
-                sys.stdout.write(("" if opened else "\n") + live.finish())
-                sys.stdout.flush()
-            else:
+            if not streamed_live:
                 print(fres["reply"])
             model_name = (reg["roles"].get(srv["role"]) or {}).get("name", srv["role"])
-            sys.stderr.write(f"[{srv['role']} | {model_name} | cpu | first token {fres['ttftSec']}s | total {fres['elapsedSec']}s]\n")
+            sys.stderr.write(f"[{srv['role']} | {model_name} | first token {fres['ttftSec']}s | total {fres['elapsedSec']}s]\n")
             _maybe_apply_reply(prompt_str, str(fres["reply"]), Path.cwd())
             return 0
 

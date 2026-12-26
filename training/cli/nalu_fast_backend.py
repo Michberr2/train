@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Persistent Warm Local CPU Backend + Live Token Streaming for Nalu CLI & nalu-obl.
+"""Persistent Warm Local Backend + Live Token Streaming for Nalu CLI & nalu-obl.
 
-Eliminates the ~20s llama-server cold boot by maintaining a single lightweight,
-GPU-safe (-ngl 0) warm loopback server on 127.0.0.1:18099 (default) shared across
+The model stays loaded on the GPU; it starts on the CPU (-ngl 0) only when memory is short.
+Eliminates the ~20s llama-server cold boot by maintaining a single lightweight
+warm loopback server on 127.0.0.1:18099 (default) shared across
 `nalu` and `nalu-obl` sessions, plus Server-Sent Events (SSE) live token streaming
 for sub-second time-to-first-token and 1-3s conversational replies.
 """
 from __future__ import annotations
 
+import atexit
 import fcntl
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -17,8 +20,10 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 THIS_FILE = Path(__file__).resolve()
@@ -27,6 +32,7 @@ RUNS = TRAINING / "runs"
 TEACHERS_DIR = TRAINING / "assist" / "uncensored_teachers"
 
 DEFAULT_WARM_PORT = int(os.environ.get("NALU_FAST_CPU_PORT", "18099"))
+AGENT_PORT = int(os.environ.get("NALU_AGENT_PORT", "18117"))
 PID_FILE = RUNS / "nalu-fast-cpu.pid"
 LOCK_FILE = RUNS / "nalu-fast-cpu.lock"
 LOG_FILE = RUNS / "nalu-fast-cpu.log"
@@ -70,15 +76,61 @@ def probe_warm_server(port: int = DEFAULT_WARM_PORT, timeout: float = 0.45) -> d
     return {"url": base, "role": active_alias, "port": port}
 
 
-def _stop_managed_pid() -> None:
-    if not PID_FILE.is_file():
+def _command(pid: int) -> str:
+    try:
+        return subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _pid_file(port: int) -> Path:
+    return PID_FILE if port == DEFAULT_WARM_PORT else RUNS / f"nalu-warm-{port}.pid"
+
+
+def _managed_device(port: int = DEFAULT_WARM_PORT) -> str:
+    """Where our own warm server runs: gpu, cpu, or "" when it is not ours."""
+    try:
+        cmd = _command(int(_pid_file(port).read_text(encoding="utf-8").split()[0]))
+    except (OSError, ValueError, IndexError):
+        return ""
+    return "" if "llama-server" not in cmd else "cpu" if "-ngl 0" in cmd else "gpu"
+
+
+def _pick_device(size_gb: float, port: int = DEFAULT_WARM_PORT) -> str:
+    """The GPU, also beside a trainer (the owner's choice, 2026-12-26), unless memory is short. NALU_FAST_DEVICE=cpu overrides."""
+    asked = os.environ.get("NALU_FAST_DEVICE", "").strip().lower()
+    if asked in ("cpu", "gpu"):
+        return asked
+    if _managed_device(port) == "gpu":
+        return "gpu"  # already loaded, so its memory is already counted
+    try:
+        out = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5).stdout
+        page = int(re.search(r"page size of (\d+)", out)[1])
+        free = sum(int(re.search(rf"Pages {k}:\s+(\d+)", out)[1]) for k in ("free", "inactive", "purgeable")) * page / 1e9
+    except (OSError, subprocess.SubprocessError, TypeError, ValueError):
+        return "cpu"
+    return "gpu" if free > size_gb + 4 else "cpu"
+
+
+def _answering(port: int) -> bool:
+    """True while the server is in the middle of a reply, perhaps for another window."""
+    try:
+        with urlopen(f"http://127.0.0.1:{port}/slots", timeout=0.6) as r:
+            return any(s.get("is_processing") for s in json.load(r))
+    except Exception:
+        return False
+
+
+def _stop_managed_pid(port: int = DEFAULT_WARM_PORT) -> None:
+    pid_file = _pid_file(port)
+    if not pid_file.is_file():
         return
     try:
-        raw = PID_FILE.read_text(encoding="utf-8").strip()
+        raw = pid_file.read_text(encoding="utf-8").strip()
         pid = int(raw.splitlines()[0]) if raw else 0
     except Exception:
         pid = 0
-    if pid > 1:
+    if pid > 1 and "llama-server" in _command(pid):  # after a restart the number can belong to something else
         try:
             os.kill(pid, signal.SIGTERM)
             deadline = time.monotonic() + 4.0
@@ -88,10 +140,12 @@ def _stop_managed_pid() -> None:
                     time.sleep(0.1)
                 except OSError:
                     break
+            else:
+                os.kill(pid, signal.SIGKILL)  # a frozen server does not hear the polite request
         except OSError:
             pass
     try:
-        PID_FILE.unlink(missing_ok=True)
+        pid_file.unlink(missing_ok=True)
     except Exception:
         pass
 
@@ -109,18 +163,26 @@ def stop_warm_server() -> bool:
             fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
 
 
+def _first_words(url: str, role: str) -> None:
+    """One unseen word, so the slow first pass is over before the user's own question."""
+    try:
+        _stream_once(url, [{"role": "user", "content": "Hi"}], role=role, max_tokens=1, timeout_sec=20)
+    except Exception:
+        pass
+
+
 def ensure_warm_cpu_server(
     role: str = "auto",
     *,
     port: int = DEFAULT_WARM_PORT,
     reasoning_budget: int = 0,
     timeout_sec: float = 90.0,
+    fresh: bool = False,
 ) -> dict[str, Any]:
-    """Ensure a persistent warm GPU-safe CPU llama-server is listening on loopback port.
+    """Ensure the persistent warm llama-server is listening: on the GPU, or on the CPU when memory is short.
 
     - Fast path (~2ms): reuses already-warm server on 127.0.0.1:port with zero cold boot.
-    - Cold path (once per reboot/model switch): starts detached `llama-server` (-ngl 0, -c 4096,
-      -t 8) so every future `nalu` and `nalu-obl` command responds in 1-3 seconds.
+    - Cold path (once per reboot/model switch): starts detached `llama-server` (-c 4096) so every future `nalu` and `nalu-obl` command responds in 1-3 seconds.
     """
     hub = _ensure_hub()
     reg = hub.load_registry()
@@ -142,8 +204,18 @@ def ensure_warm_cpu_server(
         raise RuntimeError(f"No downloaded CPU-safe local model found for role '{requested}'.")
 
     # Fast lock-free probe first (~2ms)
+    device = _pick_device(float(reg["roles"][requested].get("sizeGb") or 5), port)
+
+    def fits(st: dict[str, Any] | None) -> bool:
+        if not st or not (st["role"] == requested or (role == "auto" and st["role"] in cpu_safe_order)):
+            return False
+        here = _managed_device(port)
+        return here in ("", device) or here == "gpu" and _answering(port)  # a crawling CPU server is replaced even in the middle of a reply
+
+    if fresh:
+        _stop_managed_pid(port)
     existing = probe_warm_server(port)
-    if existing and (existing["role"] == requested or (role == "auto" and existing["role"] in cpu_safe_order)):
+    if fits(existing):
         return {
             "url": existing["url"],
             "role": existing["role"] or requested,
@@ -156,7 +228,7 @@ def ensure_warm_cpu_server(
         fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
         try:
             existing = probe_warm_server(port)
-            if existing and (existing["role"] == requested or (role == "auto" and existing["role"] in cpu_safe_order)):
+            if fits(existing):
                 return {
                     "url": existing["url"],
                     "role": existing["role"] or requested,
@@ -166,7 +238,7 @@ def ensure_warm_cpu_server(
 
             # If our managed server is running a different model on this port, swap it cleanly
             if existing is not None:
-                _stop_managed_pid()
+                _stop_managed_pid(port)
                 time.sleep(0.25)
 
             # Check if port is occupied by an unmanaged process; if so, pick an adjacent loopback port
@@ -188,7 +260,7 @@ def ensure_warm_cpu_server(
 
             info = reg["roles"][requested]
             # 4096 ctx + 6 P-core threads keeps RAM tight (~2.8GB) & avoids slow E-core contention
-            ctx = min(int(info.get("defaultCtx", 8192)), 4096)
+            ctx = min(int(info.get("defaultCtx", 8192)), 4096) if port != AGENT_PORT else 16384
             threads = 6
             cmd = [
                 srv,
@@ -199,9 +271,8 @@ def ensure_warm_cpu_server(
                 "-np", "1",
                 "--alias", requested,
                 "--jinja",
-                "-ngl", "0",
-                "-t", str(threads),
-                "-tb", str(threads),
+                # "all", not 99: trainers wait for a server started with 99, and must not wait for this one.
+                *(["-ngl", "all", "-t", "2"] if device == "gpu" else ["-ngl", "0", "-t", str(threads), "-tb", str(threads)]),
             ]
             if reasoning_budget == 0:
                 cmd.extend(["--reasoning", "off", "--reasoning-budget", "0"])
@@ -210,7 +281,7 @@ def ensure_warm_cpu_server(
 
             lf = LOG_FILE.open("a", encoding="utf-8")
             try:
-                lf.write(f"\n=== [warm-cpu] launching role={requested} port={chosen_port} threads={threads} ctx={ctx} ===\n")
+                lf.write(f"\n=== [warm-cpu] launching role={requested} device={device} port={chosen_port} ctx={ctx} ===\n")
                 lf.flush()
                 proc = subprocess.Popen(
                     cmd,
@@ -223,7 +294,7 @@ def ensure_warm_cpu_server(
                 lf.close()
 
             if chosen_port == port:
-                PID_FILE.write_text(f"{proc.pid}\n{requested}\n", encoding="utf-8")
+                _pid_file(port).write_text(f"{proc.pid}\n{requested}\n", encoding="utf-8")
 
             deadline = time.monotonic() + timeout_sec
             while time.monotonic() < deadline:
@@ -231,6 +302,7 @@ def ensure_warm_cpu_server(
                     raise RuntimeError(f"Warm llama-server exited early (rc={proc.returncode}). Inspect {LOG_FILE}")
                 st = probe_warm_server(chosen_port, timeout=0.6)
                 if st is not None:
+                    _first_words(st["url"], requested)
                     return {
                         "url": st["url"],
                         "role": requested,
@@ -314,7 +386,102 @@ class _ThinkStreamFilter:
         return rem
 
 
-def stream_chat_completion(
+def keep_recent(history: list[dict[str, Any]], *, max_tokens: int, ctx: int = 4096) -> None:
+    """Forgets the oldest half of a chat once it nears the model's limit.
+
+    Dropping one message per turn would change the start of the prompt every time and make the
+    server read the whole chat again; dropping many at once keeps replies quick in between.
+    """
+    room = max(600, ctx - max_tokens - 200) * 3
+    size = lambda: sum(len(str(m.get("content") or "")) for m in history)  # noqa: E731
+    if size() <= room:
+        return
+    while len(history) > 1 and size() > room // 2:
+        del history[0]
+    while len(history) > 1 and history[0].get("role") != "user":
+        del history[0]
+
+
+def agent_server(role: str = "auto") -> dict[str, Any]:
+    """The 9B model for agent work, which it does clearly better than the 4B. Short of memory, the chat model does it."""
+    hub = _ensure_hub()
+    reg = hub.load_registry()
+    if role == "auto" and "compact" in reg["roles"] and hub.is_role_downloaded(reg, "compact") and _pick_device(6.5, AGENT_PORT) == "gpu":
+        try:
+            srv = ensure_warm_cpu_server("compact", port=AGENT_PORT)
+            atexit.register(_stop_managed_pid, AGENT_PORT)
+            return srv
+        except Exception:
+            pass
+    return ensure_warm_cpu_server(role=role)
+
+
+class _Watch:
+    """Notices a server that has frozen in the middle of a reply. A busy one still answers /health, so it is left alone."""
+
+    def __init__(self, base_url: str) -> None:
+        self.url, self.port = base_url.rstrip("/"), int(base_url.rstrip("/").rsplit(":", 1)[-1])
+        self.heard, self.over = time.monotonic(), threading.Event()
+        threading.Thread(target=self._look, daemon=True).start()
+
+    def _look(self) -> None:
+        missed = 0
+        while not self.over.wait(1.0):
+            if time.monotonic() - self.heard < 4:
+                missed = 0
+                continue
+            try:
+                with urlopen(f"{self.url}/health", timeout=3):
+                    missed = 0
+            except Exception:
+                missed += 1
+            if missed >= 3 and not self.over.is_set():
+                _stop_managed_pid(self.port)  # ends the silent wait: the reader sees the line drop and starts again
+                return
+
+
+def stream_chat_completion(base_url: str, messages: list[dict[str, Any]], *, role: str = "micro", on_chunk: Callable[[str], None] | None = None, **options: Any) -> dict[str, Any]:
+    """One reply. If the server dies or freezes it is started again and asked again, once, and the user only sees a pause."""
+    shown: list[str] = []
+
+    def pass_on(piece: str) -> None:
+        shown.append(piece)
+        if on_chunk is not None:
+            on_chunk(piece)
+
+    port = int(base_url.rstrip("/").rsplit(":", 1)[-1])
+    ours = port in (DEFAULT_WARM_PORT, AGENT_PORT)
+    for attempt in (1, 2):
+        try:
+            res = _stream_once(base_url, messages, role=role, on_chunk=pass_on, watch=ours, **options)
+            res["streamed"] = on_chunk is not None
+            return res
+        except HTTPError as exc:
+            raise RuntimeError(f"The model refused this: {exc.read(300).decode('utf-8', 'replace')}") from None
+        except (OSError, HTTPException) as exc:
+            if shown:
+                note = "\n\n(The model stopped here. Ask again to get the rest.)"
+                if on_chunk is not None:
+                    on_chunk(note)
+                return {"ok": True, "reply": "".join(shown).strip() + note, "thought": "", "pod": role, "elapsedSec": 0, "ttftSec": 0, "streamed": on_chunk is not None, "verified": False, "cut": True}
+            if attempt == 2 or not ours:
+                raise RuntimeError(f"The model did not answer ({exc}). Its log is {LOG_FILE}") from None
+            base_url = ensure_warm_cpu_server(role, port=port, fresh=True)["url"]
+    raise AssertionError("not reached")
+
+
+def _lines(resp: Any, guard: _Watch | None) -> Iterator[bytes]:
+    try:
+        for line in resp:
+            if guard:
+                guard.heard = time.monotonic()
+            yield line
+    finally:
+        if guard:
+            guard.over.set()
+
+
+def _stream_once(
     base_url: str,
     messages: list[dict[str, Any]],
     *,
@@ -326,6 +493,8 @@ def stream_chat_completion(
     on_first_token: Callable[[], None] | None = None,
     on_chunk: Callable[[str], None] | None = None,
     timeout_sec: float = 120.0,
+    extra: dict[str, Any] | None = None,
+    watch: bool = False,
 ) -> dict[str, Any]:
     """Stream chat completion over SSE from a warm local llama-server with sub-second TTFT."""
     payload: dict[str, Any] = {
@@ -335,6 +504,7 @@ def stream_chat_completion(
         "temperature": float(temperature),
         "top_p": float(top_p),
         "stream": True,
+        **(extra or {}),
     }
     req = Request(
         f"{base_url.rstrip('/')}/v1/chat/completions",
@@ -350,13 +520,22 @@ def stream_chat_completion(
     visible_parts: list[str] = []
     reasoning_parts: list[str] = []
 
-    with urlopen(req, timeout=timeout_sec) as resp:
-        for raw_line in resp:
+    guard = _Watch(base_url) if watch else None
+    finished = False
+    try:
+        resp = urlopen(req, timeout=timeout_sec)
+    except BaseException:
+        if guard:
+            guard.over.set()
+        raise
+    with resp:
+        for raw_line in _lines(resp, guard):
             line = raw_line.decode("utf-8", errors="replace").strip()
             if not line or not line.startswith("data:"):
                 continue
             data_str = line[5:].strip()
             if data_str == "[DONE]":
+                finished = True
                 break
             try:
                 obj = json.loads(data_str)
@@ -384,6 +563,8 @@ def stream_chat_completion(
                         if on_chunk is not None:
                             on_chunk(safe)
 
+    if not finished:
+        raise ConnectionError("the reply broke off")
     tail = sanitize_stream_chunk(filt.flush())
     if tail:
         if not first_emitted:
@@ -410,7 +591,7 @@ def stream_chat_completion(
         "ok": True,
         "reply": reply,
         "thought": thought,
-        "pod": f"{role}@cpu",
+        "pod": f"{role}@{_managed_device() or 'cpu'}",
         "elapsedSec": elapsed,
         "ttftSec": ttft if ttft is not None else elapsed,
         "streamed": bool(on_chunk is not None),
