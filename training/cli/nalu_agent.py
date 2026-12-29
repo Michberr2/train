@@ -1038,10 +1038,10 @@ class Agent:
 
     def do_web(self, a: dict[str, Any]) -> str:
         self._say("Fetch", a["url"])
-        self.emit("page", url=a["url"])
         # Opening a page only reads, so a link found on another page is followed without asking. Rules and the mode still apply.
         if not re.match(r"^https?://", a["url"]) or not self._allowed(f"web {a['url']}", "Fetch this page?", tool="Web", value=a["url"]):
             return "Not fetched: the user said no, or it is not a web address."
+        self.emit("page", url=a["url"])  # told only once it is allowed: a program showing the page must not open it before the user's yes
         return _clip(json.dumps(tools.compile_agent_web(a["url"])["ir"], ensure_ascii=False))
 
     _CLAIMS = (("pressed or clicked", re.compile(r"\b(pressed|clicked|tapped|selected|chose)\b", re.I)), ("wrote or typed", re.compile(r"\b(wrote|typed|entered|filled in)\b", re.I)))
