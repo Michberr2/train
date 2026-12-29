@@ -320,6 +320,48 @@ def locate(text: str, old: str, new: str) -> tuple[str, str] | str | None:
     return block, new
 
 
+def _compiles(source: str) -> bool:
+    try:
+        compile(source, "<edit>", "exec")
+        return True
+    except (SyntaxError, ValueError):
+        return False
+
+
+def mend_python(text: str, old: str, new: str) -> str:
+    """The small model sometimes writes new Python lines flat, each with one space, where the file needs blocks (seen
+    on every run of one job, 2026-12-29). When the edit as written would leave a file that does not compile, the new
+    lines are set out again from their own colons and returns, starting at the indentation of the line they replace.
+    That is used only if the file then compiles, and never when the file compiled as written or was broken before."""
+    if not _compiles(text) or _compiles(text.replace(old, new, 1)):
+        return new
+    lead = lambda ln: len(ln) - len(ln.lstrip(" "))  # noqa: E731
+    widths = {lead(ln) for ln in text.splitlines() if ln.strip()} - {0}
+    unit = min(widths) if widths else 4
+    if unit < 2:
+        unit = 4
+    # Where a new function or class belongs cannot be told from flat lines, so those are left to the whole-file repair.
+    if any(re.match(r"(async\s+def|def|class|@)\b|@", ln.strip()) for ln in new.splitlines()[1:]):
+        return new
+    first = next((ln for ln in old.splitlines() if ln.strip()), "")
+    base, level, out = lead(first), 0, []
+    for ln in new.splitlines(keepends=True):
+        bare = ln.strip()
+        if not bare:
+            out.append(ln)
+            continue
+        if re.match(r"(elif\b|else\s*:|except\b|finally\s*:)", bare):
+            level = max(level - 1, 0)
+        out.append(" " * (base + unit * level) + bare + ("\n" if ln.endswith("\n") else ""))
+        code = bare.split("#", 1)[0].rstrip()
+        if code.endswith(":"):
+            level += 1
+        elif re.match(r"(return|raise|pass|break|continue)\b", bare) and level > 0:
+            level -= 1
+    mended = "".join(out)
+    return mended if _compiles(text.replace(old, mended, 1)) else new
+
+
 def keep_indent(text: str, old: str, new: str) -> str:
     """The small model sometimes writes a changed line with an indentation the file never uses (one space in a file
     indented by four). When old and new have the same number of lines, such a line takes the indentation of the line it
@@ -410,6 +452,32 @@ def _locate_with_gaps(have: list[str], want: list[str], keys: list[str], old: st
             out += fate[i] or []
     out += tail
     return block, "\n".join(out) + ("\n" if block.endswith("\n") else "")
+
+
+LONG_TASK = 14000  # characters; about a quarter of what the agent model can hold at once
+
+
+def _fit_task(text: str, limit: int = LONG_TASK) -> str:
+    """A message too long for the model to hold: its start and its end stay (the ask is nearly always at one of them),
+    and the whole of it is saved to a file that the agent can search and read. A shorter message is left as it is."""
+    if len(text) <= limit:
+        return text
+    try:
+        import hashlib
+
+        folder = Path(os.environ.get("NALU_HOME") or Path.home() / ".nalu") / "pasted"
+        folder.mkdir(parents=True, exist_ok=True)
+        saved = folder / f"{hashlib.sha256(text.encode('utf-8', 'replace')).hexdigest()[:12]}.txt"
+        saved.write_text(text, encoding="utf-8")
+        where = f"The whole message is saved in {saved}: use search or read on that file for anything in the part left out."
+    except OSError:
+        where = "It could not be saved, so ask the user for any detail from the part left out."
+    keep = limit // 2
+    head, tail = text[:keep], text[-keep:]
+    head = head[: head.rfind("\n") + 1] or head
+    tail = tail[tail.find("\n") + 1 :] or tail
+    left = len(text) - len(head) - len(tail)
+    return f"{head}\n[This message is very long. {left} characters of its middle ({text[len(head):len(text) - len(tail)].count(chr(10))} lines) are left out here. {where}]\n\n{tail}"
 
 
 def _tools_note(task: str) -> str:
@@ -978,6 +1046,8 @@ class Agent:
         if not old or text.count(old) > 1:
             return "That old text is in the file more than once. Include the lines around it."
         new = keep_indent(text, old, new)
+        if p.suffix == ".py":
+            new = mend_python(text, old, new)
         return self._change(p, "Edit", find_text=old, replace_text=new)
 
     def do_run(self, a: dict[str, Any]) -> str:
@@ -1143,6 +1213,7 @@ class Agent:
         room = max(1500, _context_size(srv["url"]) - MAX_TOKENS - 200)
         earlier = "".join(f"{m['role']}: {str(m['content'])[:300]}\n" for m in (before or [])[-4:])
         task_text, attached = session.expand_mentions(task, self.root, allow=self._may_attach)
+        task_text = _fit_task(task_text)
         for path in attached:
             self._say("Attach", self._short(Path(path)))
         rules = session.project_notes(self.root)
