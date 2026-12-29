@@ -362,6 +362,48 @@ def mend_python(text: str, old: str, new: str) -> str:
     return mended if _compiles(text.replace(old, mended, 1)) else new
 
 
+def unflatten_python(text: str) -> str:
+    """A whole Python file the small model wrote flat: top-level lines at the margin and every nested line with one
+    space, whatever its depth (seen 2026-12-29: `class Circle:` / ` def __init__(self, radius):` / ` self.radius = radius`).
+    The blocks are set out again from the colons, the returns and where the margin lines are. Used only when the text
+    as written does not compile, every indented line has exactly one space, and the result compiles."""
+    lines = text.splitlines()
+    lead = lambda ln: len(ln) - len(ln.lstrip(" "))  # noqa: E731
+    inner = [ln for ln in lines if ln.strip() and lead(ln)]
+    if not inner or "\t" in text or any(lead(ln) != 1 for ln in inner) or _compiles(text):
+        return text
+    if any(ln.count('"""') % 2 or ln.count("'''") % 2 for ln in lines):  # a long string's lines are not code
+        return text
+    out, level, in_class, open_brackets = [], 0, False, 0
+    for ln in lines:
+        bare = ln.strip()
+        if not bare:
+            out.append("")
+            continue
+        if open_brackets > 0:  # inside ( [ {: any indentation will do
+            out.append("    " * (level + 1) + bare)
+        else:
+            if lead(ln) == 0:
+                level = 0
+                in_class = bare.startswith("class ") or (in_class and bare.startswith("@"))
+            else:
+                if re.match(r"(async\s+def|def)\b|@", bare) and in_class:
+                    level = 1
+                elif re.match(r"(elif\b|else\s*:|except\b|finally\s*:)", bare):
+                    level -= 1
+                level = max(level, 1)
+            out.append("    " * level + bare)
+            code = bare.split("#", 1)[0].rstrip()
+            if code.endswith(":"):
+                level += 1
+            elif re.match(r"(return|raise|pass|break|continue)\b", bare) and level > 0:
+                level -= 1
+        code = re.sub(r"(\"[^\"\n]*\"|'[^'\n]*')", "", bare.split("#", 1)[0])
+        open_brackets = max(0, open_brackets + sum(code.count(c) for c in "([{") - sum(code.count(c) for c in ")]}"))
+    mended = "\n".join(out) + ("\n" if text.endswith("\n") else "")
+    return mended if _compiles(mended) else text
+
+
 def keep_indent(text: str, old: str, new: str) -> str:
     """The small model sometimes writes a changed line with an indentation the file never uses (one space in a file
     indented by four). When old and new have the same number of lines, such a line takes the indentation of the line it
@@ -489,6 +531,10 @@ def _tools_note(task: str) -> str:
         return f"{note}\n" if note else ""
     except Exception:
         return ""
+
+
+# A command that writes quoted text into a source file: echo '...' > x.py, printf "..." > x.js, cat > x.py << EOF.
+_SHELL_WRITES_CODE_RE = re.compile(r"""(?:\b(?:echo|printf)\b[^|;&]*?['"][^|;&]*?|\bcat\b\s*(?:<<-?\s*['"]?\w+['"]?\s*)?)>{1,2}\s*([\w./~-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|json|html|css|rb|go|rs|java|c|h|cpp|sh|toml|yaml|yml|md))\b""")
 
 
 class Agent:
@@ -944,7 +990,8 @@ class Agent:
             return why
         if "content" not in a:
             return "No text came for the file, so it was not written. Use write again."
-        return self._change(p, "Rewrite" if p.exists() else "Create", full_content=a["content"])
+        content = unflatten_python(a["content"]) if p.suffix == ".py" and isinstance(a["content"], str) else a["content"]
+        return self._change(p, "Rewrite" if p.exists() else "Create", full_content=content)
 
     def _repair(self, srv: dict[str, Any], msgs: list[dict[str, str]], act: dict[str, Any], result: str) -> str:
         """An edit left a syntax error (most often lost indentation, which more edits rarely mend). The model is shown
@@ -962,6 +1009,8 @@ class Agent:
             "(most often the indentation). Only the fence: no JSON and no words before or after it. Indent with 4 spaces."
         )
         fixed = self._file_text(srv, msgs, act, ask=ask)
+        if fixed and p is not None and p.suffix == ".py":
+            fixed = unflatten_python(fixed)
         if not fixed or fixed.strip() == now.strip():
             return result
         return f"{result}\nSo the whole file was written again to mend it. {self._change(p, 'Repair', full_content=fixed)}"
@@ -1057,6 +1106,12 @@ class Agent:
         self._say("Run", cmd)
         if len(cmd) > ui.term_width() - 10 or "\n" in cmd:
             print("     " + ui.tone("text", ui.sanitize_terminal_text(cmd).replace("\n", "\n     ")))  # never approve what was cut off
+        wrote = _SHELL_WRITES_CODE_RE.search(cmd)
+        if wrote:  # text written through a command loses its line breaks and indentation far too often: the write tool keeps them
+            self._sub("Not run: files are written with write, not through a command.")
+            return (f"Not run, nothing was done. A command is the wrong way to put text in {wrote.group(1)}: line breaks and indentation get lost. "
+                    f"Use write with the path {wrote.group(1)} and the file's whole text, each line on its own line (write makes missing folders itself). "
+                    "Keep run for running things.")
         if cmd and cmd == self.refused:
             self._sub("Already turned down, so not asked again.")
             return "This exact command was already turned down. It was not run. Do not try it again; say so in answer."
@@ -1105,7 +1160,23 @@ class Agent:
             self.failing.pop(about, None)
         elif _CHECK_RE.search(cmd) and proc.returncode != 127 and not _NO_TOOL_RE.search(out):
             self.failing[about] = f"`{cmd[:120]}` ended with exit code {proc.returncode}"
-        return f"{note}Exit code {proc.returncode}.\n{out or '(no output)'}"
+        return f"{note}Exit code {proc.returncode}.\n{out or '(no output)'}" + self._same_failure(cmd, good, out)
+
+    def _same_failure(self, cmd: str, good: bool, out: str) -> str:
+        """Words for the model when a command fails in exactly the way it failed last time, after a change meant to fix it."""
+        seen = self.__dict__.setdefault("_failed_as", {})
+        if good:
+            seen.pop(cmd, None)
+            return ""
+        before, count = seen.get(cmd, ("", 0))
+        if before != out:
+            seen[cmd] = (out, 1)
+            return ""
+        seen[cmd] = (out, count + 1)
+        last = next((ln.strip() for ln in reversed(out.splitlines()) if ln.strip()), "")
+        return ("\n\nThis is exactly the failure from the last time you ran this, so what you changed in between did not touch its cause. "
+                "Do not make another small change in the same place. " + (f"Find the line of code that produces `{last[:160]}` and work out, value by value, why it is reached with this command. " if last else "")
+                + "Then fix that." + (" You have now failed this way several times: read the whole file again and rewrite the part that handles this case." if count + 1 >= 3 else ""))
 
     def _checked(self, cmd: str) -> str:
         """What a command checks: the files it names, with `python -m tests.test_cart` read as tests/test_cart.py."""
