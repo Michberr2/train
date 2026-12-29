@@ -60,12 +60,19 @@ import nalu_design_marketing as design_mkt  # noqa: E402
 import nalu_fast_backend as fast_cpu  # noqa: E402
 import nalu_game as game_mod  # noqa: E402
 import nalu_logo as ui  # noqa: E402
+import nalu_memory as memory  # noqa: E402
 import nalu_media_ops as media  # noqa: E402
+import nalu_permissions as perms  # noqa: E402
 import nalu_phone_bridge as phone_bridge  # noqa: E402
 import nalu_security_audit as sec_audit  # noqa: E402
+import nalu_security_review as sec_review  # noqa: E402
+import nalu_session as session  # noqa: E402
 import nalu_workspace_agent as ws_agent  # noqa: E402
 
 _LAST_AI_REPLY = ""
+_SESSION: session.Session | None = None  # the talk being kept; None in tests and one-line calls that do not keep one
+_EDIT_MARK = 0  # edits on record when this session began, and when its last job began
+_JOB_MARK = 0
 
 TTY = ui.is_tty()
 
@@ -169,6 +176,7 @@ def _banner_facts() -> list[str]:
     if len(here) > room:
         here = "…" + here[1 - room:]
     facts = [ui.fact("Folder", here), ui.fact("Model", f"{CPU_MODEL_ROLE}, on this computer" + ("" if BACKEND_MODE == "auto" else f" ({BACKEND_MODE})"))]
+    facts.append(ui.fact("Access", "") + ui.mode_badge(agent.mode()) + dim("  Shift+Tab changes it"))
     live = _detect_live_train_status()
     step, goal = live.get("step"), live.get("maxSteps")
     if live.get("state") == "running" and step is not None:
@@ -303,7 +311,7 @@ def _maybe_apply_workspace_reply(prompt: str, reply: str, *, force_apply: bool =
     _print_workspace_apply_summary(rep)
 
 
-def _ask_local_cpu(prompt: str, *, max_tokens: int = 1024, stream_to_tty: bool = False) -> dict[str, Any]:
+def _ask_local_cpu(prompt: str, *, max_tokens: int = 1024, stream_to_tty: bool = False, notes: str = "", on_chunk: Any = None) -> dict[str, Any]:
     """Fast 1-3s zero-GPU-contention local CPU chat via persistent warm server + live token streaming."""
     global _CPU_CHAT_HISTORY
     try:
@@ -322,8 +330,13 @@ def _ask_local_cpu(prompt: str, *, max_tokens: int = 1024, stream_to_tty: bool =
             sys_content = ws_agent.build_workspace_system_instruction(target_dir, prompt, include_nalu_persona=True)
             eff_max_tokens = max(max_tokens, 2048)
         else:
-            sys_content = "You are Nalu, a sharp, concise local terminal AI for conversation, coding, defensive security, design, and marketing."
+            sys_content = "You are Nalu, a sharp, concise local terminal AI for conversation, coding, security, design, and marketing. " + agent.where_i_am() + "\n" + perms.POLICY
+            rules = session.project_notes(Path.cwd(), limit=1200)  # the chat model's window is small; the agent gets them whole
+            if rules:
+                sys_content += "\n" + rules
             eff_max_tokens = max_tokens
+        if notes:
+            sys_content += "\n" + notes
 
         spin_lbl = (
             "Nalu thinking"
@@ -342,7 +355,7 @@ def _ask_local_cpu(prompt: str, *, max_tokens: int = 1024, stream_to_tty: bool =
                 msgs,
                 role=srv["role"],
                 max_tokens=eff_max_tokens,
-                on_chunk=live.feed if streamed_live else None,
+                on_chunk=live.feed if streamed_live else on_chunk,
             )
 
         clean = str(res.get("reply") or "").strip()
@@ -353,14 +366,14 @@ def _ask_local_cpu(prompt: str, *, max_tokens: int = 1024, stream_to_tty: bool =
         return {"ok": False, "error": f"Local CPU backend failed: {exc}"}
 
 
-def _chat_backend(prompt: str, *, deep_verify: bool = False, stream_to_tty: bool = False) -> dict[str, Any]:
+def _chat_backend(prompt: str, *, deep_verify: bool = False, stream_to_tty: bool = False, notes: str = "") -> dict[str, Any]:
     """Route chat cleanly: avoids GPU deadlock on :8787 while Metal 4 GPU training is active."""
     mode = BACKEND_MODE.lower()
     if mode == "cpu":
-        return _ask_local_cpu(prompt, stream_to_tty=stream_to_tty)
+        return _ask_local_cpu(prompt, stream_to_tty=stream_to_tty, notes=notes)
 
     if mode == "auto" and not deep_verify:  # the warm model starts to answer at once; the chat server is for --backend daemon and checked answers
-        return _ask_local_cpu(prompt, stream_to_tty=stream_to_tty)
+        return _ask_local_cpu(prompt, stream_to_tty=stream_to_tty, notes=notes)
 
     with ui.ShootingStarSpinner("Nalu thinking (:8787 local daemon)"):
         res = _http_json(
@@ -380,13 +393,21 @@ def _chat_backend(prompt: str, *, deep_verify: bool = False, stream_to_tty: bool
     ):
         if TTY:
             print(yellow("  [:8787 daemon busy/timed out -> switching to fast local CPU backend]"), flush=True)
-        return _ask_local_cpu(prompt, stream_to_tty=stream_to_tty)
+        return _ask_local_cpu(prompt, stream_to_tty=stream_to_tty, notes=notes)
     return res
 
 
 def cmd_ask(prompt: str, *, deep_verify: bool = False, raw_json: bool = False) -> int:
     global _LAST_AI_REPLY
-    res = _chat_backend(prompt, deep_verify=deep_verify, stream_to_tty=not raw_json)
+    no = perms.never(prompt)
+    if no:  # turned down here: the small model cannot be relied on to
+        print(json.dumps({"ok": True, "reply": perms.decline(no), "declined": no}, indent=2) if raw_json else "\n" + ui.format_cli_markdown(perms.decline(no), bullet=True) + "\n")
+        return 0
+    told = memory.command(prompt, input if sys.stdin.isatty() else None) if not raw_json else None
+    if told is not None:
+        print(f"\n  {told}\n")
+        return 0
+    res = _chat_backend(prompt, deep_verify=deep_verify, stream_to_tty=not raw_json, notes="" if raw_json else memory.recall(prompt))
     if raw_json:
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok", True) and not res.get("offline") else 1
@@ -399,10 +420,14 @@ def cmd_ask(prompt: str, *, deep_verify: bool = False, raw_json: bool = False) -
         print(red(f"Error: {res['error']}"))
         return 1
     _LAST_AI_REPLY = reply.strip()
+    memory.save(prompt, _LAST_AI_REPLY)
+    if _SESSION is not None:
+        _SESSION.add(prompt, _LAST_AI_REPLY)
+    _auto_compact()
     if not res.get("streamed"):
         if TTY:
             print("")
-            print(ui.format_cli_markdown(_LAST_AI_REPLY))
+            print(ui.format_cli_markdown(_LAST_AI_REPLY, bullet=True))
         else:
             print(_LAST_AI_REPLY)
     _maybe_apply_workspace_reply(prompt, _LAST_AI_REPLY)
@@ -425,10 +450,19 @@ def cmd_ask(prompt: str, *, deep_verify: bool = False, raw_json: bool = False) -
 def cmd_agent(task: str, *, auto_yes: bool = False) -> int:
     """Work on a task in this folder: look, change, run and check until it is done."""
     global _LAST_AI_REPLY
+    no = perms.never(task)
+    if no:
+        print("\n" + ui.format_cli_markdown(perms.decline(no), bullet=True) + "\n")
+        return 1
+    global _JOB_MARK
+    _JOB_MARK = session.edit_mark(code_eng.BACKUP_DIR)
     res = agent.run_task(task, before=_CPU_CHAT_HISTORY, role=CPU_MODEL_ROLE.strip() or "auto", yes=auto_yes)
     _LAST_AI_REPLY = res.get("answer") or ""
+    if _SESSION is not None:
+        _SESSION.add(task, _LAST_AI_REPLY or res.get("state") or "", kind="job", changed=res.get("changed") or [])
     if _LAST_AI_REPLY:
         _CPU_CHAT_HISTORY.extend(({"role": "user", "content": task}, {"role": "assistant", "content": _LAST_AI_REPLY}))
+    _auto_compact()
     return 0 if res["ok"] else 1
 
 
@@ -600,6 +634,21 @@ def cmd_sec_audit(target: str = ".", *, fail_on: str | None = None, as_json: boo
             print(dim(f"  ... {len(rep['findings']) - 40} more findings (use --json for full list)"))
         print("")
     return 1 if sec_audit.exceeds_threshold(rep, fail_on) else 0
+
+
+def cmd_security_review(base: str = "", *, as_json: bool = False, fail_on: str | None = None) -> int:
+    """Looks for real weaknesses in the changes not yet committed here (or since a branch or commit)."""
+    if as_json:
+        rep = sec_review.review(Path.cwd(), base)
+    else:
+        with ui.ShootingStarSpinner("Reviewing the changes") as spin:
+            rep = sec_review.review(Path.cwd(), base, on_step=lambda s: setattr(spin, "label", s))
+    if as_json:
+        print(json.dumps(rep, indent=2))
+    else:
+        sec_review.show(rep)
+    worst = min((sec_review.ORDER.get(f["severity"], 9) for f in rep["findings"]), default=9)
+    return 1 if not rep["ok"] or worst <= sec_review.ORDER.get((fail_on or "").lower(), -1) else 0
 
 
 def cmd_verify(
@@ -956,7 +1005,10 @@ _HELP: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("/edit <file> <find> <replace>", "Change a file, with a diff and a backup"),
         ("/apply [folder]", "Write files from the last reply into this or any folder"),
         ("/cd <folder>  /pwd", "Switch active repo/folder anywhere on your Mac"),
+        ("@file", "Put @ before a path to hand Nalu that file; Tab completes it"),
         ("/undo", "Take back the last edit"),
+        ("/diff [last]", "Everything Nalu changed in this session, or in the last job"),
+        ("/rewind [all]", "Take back the last job's changes, or the whole session's"),
         ("/design <prompt>", "Product and landing page design"),
         ("/marketing <prompt>", "Positioning, copy and SEO"),
     )),
@@ -964,6 +1016,7 @@ _HELP: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("/verify [path]", "Syntax, security and git checks"),
         ("/review [path] [--ai]", "Four-part quality review"),
         ("/sec-audit [path]", "Look for secrets and weak spots"),
+        ("/security-review [branch]", "Review the uncommitted changes for real weaknesses"),
     )),
     ("Create", (
         ("/image <prompt>", "A picture (PNG)"),
@@ -982,12 +1035,23 @@ _HELP: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("/screen", "Read the front app's screen"),
     )),
     ("Nalu", (
+        ("/permissions [ask|edits|plan|full]", "What Nalu may do without asking. Shift+Tab changes it too"),
+        ("/permissions allow|ask|deny <rule>", "Save a rule such as Run(npm test*) or Read(~/.ssh/**)"),
+        ("/access [full|ask]", "The short way to switch between asking and full access"),
         ("/model [name]", "auto, micro, compact, gemma_cpu or llama_cpu"),
+        ("/memory [on|off|clear|share|unshare]", "What Nalu remembers from earlier chats"),
         ("/style [show|set|remember]", "How Nalu talks to you"),
         ("/status  /timeline  /pipeline", "Training progress and controls"),
         ("/bench  /mesh  /models", "Test results, mesh and checkpoints"),
         ("/game [--endless]", "Endless Nalu dino runner — eat frontier model logos"),
-        ("/logo  /reset  /quit", "Show the logo, start fresh, leave"),
+        ("/init", "Write NALU.md: the notes Nalu reads at the start of every request here"),
+        ("/sessions  /resume [number]", "Earlier talks, and going on with one (`nalu -c` from the shell)"),
+        ("/compact", "Shorten a long talk to a summary and keep going"),
+        ("/context", "Folder, mode, notes, your commands and how full the talk is"),
+        ("/doctor", "Check every part Nalu needs on this computer"),
+        ("/mcp", "Your outside tools (MCP servers) and what each can do"),
+        ("/commands", "Your own commands: .nalu/commands/<name>.md runs as /<name>"),
+        ("/logo  /clear  /quit", "Show the logo, start fresh, leave"),
     )),
     ("Phone", (
         ("nalu sms status | send <+1...> <msg>", "Owner-only SMS status or explicit outbound text"),
@@ -995,6 +1059,9 @@ _HELP: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("nalu phone status|start|test <msg>", "Connect SMS & calls to this exact local Nalu AI"),
     )),
 )
+
+
+_BUILT_IN = frozenset(w[1:] for _, rows in _HELP for cmd, _ in rows for w in cmd.split() if re.fullmatch(r"/[a-z0-9-]+", w)) | {"reset", "new", "continue", "quit", "exit", "help", "hunt", "dino", "agent"}
 
 
 def _print_help() -> None:
@@ -1006,11 +1073,261 @@ def _print_help() -> None:
     print(dim("\n  Tab completes a command. Alt+Enter or Ctrl+J starts a new line.\n  Anything without a slash goes to Nalu.\n"))
 
 
-def run_repl() -> int:
+# --- the session: notes, resume, compact, diff, rewind ---------------------------------------------
+
+
+def _begin_session(resumed: dict[str, Any] | None = None) -> None:
+    """Starts keeping this talk, or takes up an earlier one where it stopped."""
+    global _SESSION, _EDIT_MARK, _JOB_MARK
+    _EDIT_MARK = _JOB_MARK = session.edit_mark(code_eng.BACKUP_DIR)
+    if resumed is None:
+        _SESSION = session.Session(Path.cwd())
+        return
+    _SESSION = session.Session(Path(resumed["folder"] or Path.cwd()), sid=resumed["id"])
+    _SESSION.turns, _SESSION.title = resumed["turns"], resumed["title"]
+    _CPU_CHAT_HISTORY[:] = resumed["history"]
+    fast_cpu.keep_recent(_CPU_CHAT_HISTORY, max_tokens=1024)
+
+
+def _has_mention(line: str) -> bool:
+    return bool(session.expand_mentions(line, Path.cwd())[1]) or session.names_code(line, Path.cwd())
+
+
+def _one_answer(prompt: str, max_tokens: int = 700) -> str:
+    """One reply from the chat model that is not part of the talk (summaries and the like)."""
+    srv = fast_cpu.ensure_warm_cpu_server(role=CPU_MODEL_ROLE.strip() or "auto", reasoning_budget=0)
+    res = fast_cpu.stream_chat_completion(srv["url"], [{"role": "user", "content": prompt}], role=srv["role"], max_tokens=max_tokens)
+    return str(res.get("reply") or "").strip()
+
+
+def cmd_sessions() -> int:
+    found = session.list_sessions(Path.cwd())
+    if not found:
+        print(dim("\n  No earlier talks yet.\n"))
+        return 0
+    print("")
+    for i, s in enumerate(found, 1):
+        where = Path(s["folder"]).name or s["folder"]
+        turns = f"{s['turns']} turn" + ("" if s["turns"] == 1 else "s")
+        print(f"  {cyan(f'{i:>2}')}  {ui.sanitize_terminal_text(s['title'])[:56]:<56}  " + dim(f"{where} · {turns} · {session.ago(s['at'])}"))
+    print(dim("\n  /resume <number> goes on with one. `nalu -c` continues the newest in this folder.\n"))
+    return 0
+
+
+def cmd_resume(which: str = "") -> int:
+    found = session.load_session(which, Path.cwd())
+    if found is None:
+        print(yellow("  No talk to continue here." if not which else f"  No talk called {which}. /sessions lists them."))
+        return 1
+    _begin_session(found)
+    folder = Path(found["folder"]) if found["folder"] else None
+    if folder and folder.is_dir() and folder.resolve() != Path.cwd().resolve():
+        os.chdir(folder)
+    print(f"\n  {green('Continuing')} {bold(ui.sanitize_terminal_text(found['title']))}  " + dim(f"{found['turns']} turns · {session.ago(found['at'])} · {Path.cwd()}"))
+    last = next((m["content"] for m in reversed(found["history"]) if m["role"] == "assistant" and m["content"]), "")
+    if last:
+        print(dim("  Last reply: ") + ui.sanitize_terminal_text(last).replace("\n", " ")[:160] + "\n")
+    return 0
+
+
+def cmd_compact() -> int:
+    before = session.history_size(_CPU_CHAT_HISTORY)
+    try:
+        with ui.ShootingStarSpinner("Summarising the talk"):
+            summary = session.compact(_CPU_CHAT_HISTORY, _one_answer)
+    except Exception as exc:
+        print(red(f"  Could not summarise: {exc}"))
+        return 1
+    if not summary:
+        print(dim("\n  The talk is still short, so there is nothing to shorten.\n"))
+        return 0
+    if _SESSION is not None:
+        _SESSION.note_summary(summary)
+    after = session.history_size(_CPU_CHAT_HISTORY)
+    print(f"\n  {green('Shortened')} {dim(f'{before:,} to {after:,} characters. Nalu goes on from this:')}\n")
+    print(ui.format_cli_markdown(summary, bullet=True) + "\n")
+    return 0
+
+
+_TALK_ROOM = max(600, 4096 - 1024 - 200) * 3  # characters of talk the chat model can hold
+
+
+def _auto_compact() -> None:
+    """A long talk is shortened by itself before the model starts to forget its beginning."""
+    if not sys.stdout.isatty() or os.environ.get("NALU_NO_AUTO_COMPACT") == "1" or not session.needs_compact(_CPU_CHAT_HISTORY, _TALK_ROOM):
+        return
+    try:
+        summary = session.compact(_CPU_CHAT_HISTORY, _one_answer)
+    except Exception:
+        return
+    if summary:
+        if _SESSION is not None:
+            _SESSION.note_summary(summary)
+        print(dim("  The talk was getting long, so Nalu shortened the early part and kept what matters. /compact shows how.\n"))
+
+
+def cmd_mcp() -> int:
+    import nalu_mcp as mcp
+
+    servers = mcp.config()
+    if not servers:
+        print(dim('\n  No outside tools yet. Name a server in ~/.nalu/mcp.json and Nalu can use its tools:\n  {"servers": {"files": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]}}}\n'))
+        return 0
+    print("")
+    for name in servers:
+        live = mcp.server(name, Path.cwd())
+        try:
+            live.start()
+            print(ui.entry(name, f"{len(live.tools)} tool{'' if len(live.tools) == 1 else 's'}", dot="good"))
+            for tool in live.tools:
+                print("    " + cyan(f"{tool['name']:<22}") + dim(" ".join(str(tool.get("description") or "").split())[:70]))
+        except mcp.McpError as exc:
+            print(ui.entry(name, str(exc), dot="bad"))
+    print(dim("\n  Nalu asks before it uses one, unless a rule of yours allows it.\n"))
+    return 0
+
+
+def cmd_doctor() -> int:
+    """Checks every part Nalu needs on this computer and says what to do about each part that is missing."""
+    rows: list[tuple[str, str, str]] = []  # dot, name, what was found
+
+    def row(ok: bool | None, name: str, found: str) -> None:
+        rows.append(("good" if ok else "warn" if ok is None else "bad", name, found))
+
+    launcher = shutil.which("nalu")
+    row(bool(launcher), "Command", launcher or "nalu is not on your PATH: add ~/.local/bin to it")
+    row(sys.version_info >= (3, 10), "Python", f"{sys.version.split()[0]} at {sys.executable}")
+    for name, port in (("Chat model", fast_cpu.DEFAULT_WARM_PORT), ("Agent model", fast_cpu.AGENT_PORT)):
+        live = fast_cpu.probe_warm_server(port)
+        row(True if live else None, name, f"ready on port {port}" + (f" ({live['role']})" if live and live.get("role") else "") if live else f"asleep: it starts by itself with your first {'question' if name.startswith('Chat') else 'task'}")
+    llama = shutil.which("llama-server")
+    row(bool(llama), "Runner", llama or "llama-server not found: brew install llama.cpp")
+    store = session.sessions_dir()
+    try:
+        store.mkdir(parents=True, exist_ok=True)
+        probe = store / ".doctor"
+        probe.write_text("ok")
+        probe.unlink()
+        row(True, "Saved talks", f"{len(session.list_sessions())} in {str(store).replace(str(Path.home()), '~')}")
+    except OSError as exc:
+        row(False, "Saved talks", f"cannot write to {store}: {exc}")
+    here = Path.cwd()
+    notes = session.note_files(here)
+    row(True if notes else None, "Notes", ", ".join(p.name for p in notes) if notes else "none here: /init writes NALU.md")
+    for tool, why in (("git", "undo and branches"), ("rg", "fast search")):
+        found = shutil.which(tool)
+        row(True if found else None, tool, found or f"not installed ({why} work without it, slower)")
+    hooked = session.hooks()
+    row(True if hooked else None, "Hooks", ", ".join(f"{k}: {v}" for k, v in hooked.items()) if hooked else "none: ~/.nalu/hooks.json can run your linter after each edit")
+    import nalu_mcp as mcp
+
+    row(True if mcp.config() else None, "Tools", ", ".join(mcp.config()) if mcp.config() else "none: ~/.nalu/mcp.json adds MCP servers (/mcp)")
+    disk = shutil.disk_usage(str(Path.home()))
+    row(disk.free > 5e9, "Disk", f"{disk.free / 1e9:,.0f} GB free")
+    print(ui.section("Nalu check-up"))
+    for dot, name, found in rows:
+        print(ui.entry(name, found, dot=dot))
+    bad = sum(dot == "bad" for dot, _, _ in rows)
+    print("\n  " + (green("Everything Nalu needs is here.") if not bad else red(f"{bad} thing{'' if bad == 1 else 's'} to fix, marked above.")) + "\n")
+    return 1 if bad else 0
+
+
+def cmd_init(force: bool = False) -> int:
+    root = Path.cwd()
+    target = root / "NALU.md"
+    if target.exists() and not force:
+        print(yellow(f"  {target.name} is already here. /init --force writes it again; your own lines would be lost."))
+        return 1
+    text = session.init_notes(root)
+    res = code_eng.apply_transactional_edit(target, full_content=text)
+    if not res.get("ok"):
+        print(red(f"  Could not write it: {res.get('error')}"))
+        return 1
+    print(f"\n  {green('Wrote')} {target}  {dim('worked out from the files here; /undo takes it back')}\n")
+    for ln in text.splitlines()[:24]:
+        print("  " + dim(ln))
+    print(dim("\n  Nalu reads it at the start of every request in this folder. Add your own rules to it.\n"))
+    return 0
+
+
+def _print_diff(diff: str, limit: int = 60) -> None:
+    rows = [ln for ln in diff.splitlines() if not ln.startswith(("---", "+++"))]
+    room = max(20, ui.term_width() - 5)
+    for ln in rows[:limit]:
+        name = "good" if ln.startswith("+") else "bad" if ln.startswith("-") else "muted"
+        print("   " + ui.tone(name, ui.sanitize_terminal_text(ln.expandtabs(4))[:room]))
+    if len(rows) > limit:
+        print("   " + dim(f"{len(rows) - limit} more lines"))
+
+
+def cmd_diff(last_job: bool = False) -> int:
+    changes = session.diff_since(_JOB_MARK if last_job else _EDIT_MARK, code_eng.BACKUP_DIR)
+    if not changes:
+        print(dim("\n  Nalu has changed no file " + ("in the last job.\n" if last_job else "in this session.\n")))
+        return 0
+    print("")
+    for path, diff in changes:
+        rows = diff.splitlines()
+        plus, minus = (sum(ln.startswith(c) and not ln.startswith(c * 3) for ln in rows) for c in "+-")
+        print(f"  {bold(path)}  {green(f'+{plus}')} {red(f'-{minus}')}")
+        _print_diff(diff)
+        print("")
+    print(dim(f"  {len(changes)} file{'' if len(changes) == 1 else 's'} changed. /rewind takes the last job back, /rewind all the whole session.\n"))
+    return 0
+
+
+def cmd_rewind(everything: bool = False, *, auto_yes: bool = False) -> int:
+    global _JOB_MARK
+    mark = _EDIT_MARK if everything else _JOB_MARK
+    edits = session.edits_since(mark, code_eng.BACKUP_DIR)
+    if not edits:
+        print(dim("\n  Nothing to take back: no file was changed " + ("in this session.\n" if everything else "by the last job. /rewind all covers the whole session.\n")))
+        return 0
+    files = list(dict.fromkeys(str(e.get("path")) for e in edits))
+    print(f"\n  This takes back {len(edits)} edit{'' if len(edits) == 1 else 's'} in: " + ", ".join(Path(f).name for f in files[:8]) + ("" if len(files) <= 8 else f" and {len(files) - 8} more"))
+    if not _confirm("  Take them back?", auto_yes):
+        print(dim("  Left as it is.\n"))
+        return 1
+    res = session.rewind(mark, code_eng.BACKUP_DIR, code_eng.undo_last_edit)
+    _JOB_MARK = session.edit_mark(code_eng.BACKUP_DIR)
+    for f in res["restored"]:
+        print("  " + green("Restored ") + f)
+    if not res["ok"]:
+        print(red(f"  Stopped: {res['error']}"))
+        return 1
+    print("")
+    return 0
+
+
+def cmd_context() -> int:
+    here = Path.cwd()
+    notes = session.note_files(here)
+    used = session.history_size(_CPU_CHAT_HISTORY)
+    room = _TALK_ROOM
+    print("")
+    print(ui.entry("Folder", str(here) + (f"  ({session.branch(here)})" if session.branch(here) else "")))
+    print(ui.entry("Mode", agent.mode()))
+    print(ui.entry("Talk", f"{len(_CPU_CHAT_HISTORY) // 2} turns, {used:,} of about {room:,} characters  {ui.progress(min(1.0, used / room))}"))
+    print(ui.entry("Notes", ", ".join(str(p).replace(str(Path.home()), "~") for p in notes) if notes else "none yet: /init writes NALU.md"))
+    custom = session.custom_commands(here)
+    print(ui.entry("Commands", ", ".join("/" + n for n in sorted(custom)) if custom else "none of your own: add .nalu/commands/<name>.md"))
+    if _SESSION is not None:
+        print(ui.entry("Session", f"{_SESSION.id}, {_SESSION.turns} kept"))
+    changed = session.diff_since(_EDIT_MARK, code_eng.BACKUP_DIR)
+    print(ui.entry("Changed", f"{len(changed)} file{'' if len(changed) == 1 else 's'} this session" + ("  (/diff)" if changed else "")))
+    print("")
+    return 0
+
+
+def run_repl(resume: str | None = None) -> int:
     global CPU_MODEL_ROLE
     _print_banner()
     _prewarm_local_cpu_async()
-    slash_names = sorted({w for _, rows in _HELP for cmd, _ in rows for w in cmd.split() if re.fullmatch(r"/[a-z0-9-]+", w)})
+    _begin_session()
+    ui.WORD_HITS = lambda word: session.mention_hits(word, Path.cwd())  # Tab on an unfinished @path
+    if resume is not None:
+        cmd_resume(resume)
+    slash_names = sorted({w for _, rows in _HELP for cmd, _ in rows for w in cmd.split() if re.fullmatch(r"/[a-z0-9-]+", w)} | {"/" + n for n in session.custom_commands(Path.cwd())})
     prompt_history: list[str] = []
     hist: Path | None = None
     try:
@@ -1029,10 +1346,13 @@ def run_repl() -> int:
                 line = ui.pro_prompt_input(
                     badge="nalu",
                     model_hint=" ".join(dict.fromkeys((BACKEND_MODE, CPU_MODEL_ROLE))),
-                    cwd_hint=Path.cwd().name,
-                    status_hint="Enter send · Alt+Enter/Ctrl+J/\\ newline · /help",
+                    cwd_hint=Path.cwd().name + (f" ({session.branch(Path.cwd())})" if session.branch(Path.cwd()) else ""),
+                    status_hint="Shift+Tab mode · Alt+Enter new line · /help",
                     history=prompt_history,
                     completer=slash_names,
+                    mode=agent.mode,
+                    on_shift_tab=agent.cycle_mode,
+                    placeholder="Ask Nalu, or type / for commands",
                 ).strip()
             except (EOFError, KeyboardInterrupt):
                 print("\n" + dim("  back to the den."))
@@ -1058,8 +1378,9 @@ def run_repl() -> int:
             if low in ("/help", "help"):
                 _print_help()
                 continue
-            if low == "/reset":
+            if low in ("/reset", "/clear", "/new"):
                 _CPU_CHAT_HISTORY.clear()
+                _begin_session()
                 rr = _http_json("/api/reset", {}, timeout=5)
                 if rr.get("offline") or not rr.get("ok", True):
                     print(green("Local CPU chat context reset") + dim(" (:8787 daemon unchanged)."))
@@ -1101,6 +1422,58 @@ def run_repl() -> int:
                 arg_str = arg_str.strip()
 
                 # Free-text slash commands: never choke on apostrophes/contractions
+                mine = session.custom_commands(Path.cwd()).get(op[1:]) if op[1:] not in _BUILT_IN else None
+                if mine is not None:  # your own command: its text becomes the request
+                    line = session.render_command(mine["body"], arg_str)
+                    print(dim(f"  {op}: {mine['path']}"))
+                    if not memory.is_note(line) and (agent.wants_agent(line) or _has_mention(line)):
+                        cmd_agent(line)
+                    else:
+                        cmd_ask(line)
+                    continue
+                if op == "/access":
+                    print(f"\n  {agent.access_command(arg_str)}\n")
+                    continue
+                if op == "/sessions":
+                    cmd_sessions()
+                    continue
+                if op in ("/resume", "/continue"):
+                    cmd_resume(arg_str)
+                    continue
+                if op == "/compact":
+                    cmd_compact()
+                    continue
+                if op == "/init":
+                    cmd_init(force="--force" in arg_str)
+                    continue
+                if op == "/diff":
+                    cmd_diff(last_job=arg_str.strip() in ("last", "job"))
+                    continue
+                if op == "/rewind":
+                    cmd_rewind(everything=arg_str.strip() == "all")
+                    continue
+                if op == "/context":
+                    cmd_context()
+                    continue
+                if op == "/doctor":
+                    cmd_doctor()
+                    continue
+                if op == "/mcp":
+                    cmd_mcp()
+                    continue
+                if op == "/commands":
+                    custom = session.custom_commands(Path.cwd())
+                    print("")
+                    for name in sorted(custom):
+                        print("  " + cyan(f"/{name:<22}") + dim(custom[name]["about"]))
+                    print(dim(("\n" if custom else "") + "  A command is a file: .nalu/commands/<name>.md here, or ~/.nalu/commands/<name>.md for every folder.\n  Its text is the request. $ARGUMENTS stands for what you type after the name.\n"))
+                    continue
+                if op == "/permissions":
+                    print("\n  " + agent.permissions_command(arg_str).replace("\n", "\n  ") + "\n")
+                    continue
+                if op == "/security-review":
+                    cmd_security_review(arg_str.split()[0] if arg_str else "")
+                    continue
                 if op == "/agent" and arg_str:
                     cmd_agent(arg_str)
                     continue
@@ -1155,104 +1528,117 @@ def run_repl() -> int:
                     print(red(f"Quote parse error: {exc}"))
                     continue
 
-                if op == "/logo":
-                    _print_banner(compact="--compact" in rest)
-                elif op in ("/game", "/hunt", "/dino"):
-                    spd = 1.0
-                    if "--speed" in rest:
-                        idx = rest.index("--speed")
-                        if idx + 1 < len(rest):
-                            try:
-                                spd = float(rest[idx + 1])
-                            except ValueError:
-                                spd = 1.0
-                    game_mod.play_nalu_hunt(
-                        endless_zen=("--endless" in rest or "--zen" in rest),
-                        speed=spd,
-                        demo_frames=28 if "--demo" in rest else 0,
-                    )
-                elif op == "/pwd":
-                    print(cyan(f"Active workspace: {Path.cwd()}"))
-                elif op == "/cd" and rest:
-                    dest = Path(rest[0]).expanduser().resolve()
-                    safe, why = ws_agent.is_safe_target_path(dest)
-                    if not safe:
-                        print(red(why))
-                    else:
-                        if not dest.exists():
-                            dest.mkdir(parents=True, exist_ok=True)
-                        if dest.is_dir():
-                            os.chdir(dest)
-                            print(green(f"Active folder -> {Path.cwd()}"))
+                try:
+                    if op == "/logo":
+                        _print_banner(compact="--compact" in rest)
+                    elif op in ("/game", "/hunt", "/dino"):
+                        spd = 1.0
+                        if "--speed" in rest:
+                            idx = rest.index("--speed")
+                            if idx + 1 < len(rest):
+                                try:
+                                    spd = float(rest[idx + 1])
+                                except ValueError:
+                                    spd = 1.0
+                        game_mod.play_nalu_hunt(
+                            endless_zen=("--endless" in rest or "--zen" in rest),
+                            speed=spd,
+                            demo_frames=28 if "--demo" in rest else 0,
+                        )
+                    elif op == "/pwd":
+                        print(cyan(f"Active workspace: {Path.cwd()}"))
+                    elif op == "/cd" and rest:
+                        dest = Path(rest[0]).expanduser().resolve()
+                        safe, why = ws_agent.is_safe_target_path(dest)
+                        if not safe:
+                            print(red(why))
                         else:
-                            print(red(f"Not a directory: {dest}"))
-                elif op == "/apply":
-                    if not _LAST_AI_REPLY:
-                        print(yellow("No previous reply to apply yet."))
-                    else:
-                        tgt = Path(rest[0]).expanduser().resolve() if rest else Path.cwd()
-                        acts = ws_agent.parse_file_actions(_LAST_AI_REPLY)
-                        if not acts:
-                            print(yellow("No file blocks found in the last reply."))
+                            if not dest.exists():
+                                dest.mkdir(parents=True, exist_ok=True)
+                            if dest.is_dir():
+                                os.chdir(dest)
+                                if _SESSION is not None:
+                                    _SESSION.note_folder(dest)
+                                print(green(f"Active folder -> {Path.cwd()}"))
+                            else:
+                                print(red(f"Not a directory: {dest}"))
+                    elif op == "/apply":
+                        if not _LAST_AI_REPLY:
+                            print(yellow("No previous reply to apply yet."))
                         else:
-                            rep = ws_agent.apply_file_actions(acts, tgt, allow_outside_target=True)
-                            _print_workspace_apply_summary(rep)
-                elif op == "/model":
-                    if rest:
-                        CPU_MODEL_ROLE = rest[0].strip()
-                        print(green(f"Active local CPU model role -> {CPU_MODEL_ROLE}"))
-                    else:
-                        print(cyan(f"Current local CPU model role: {CPU_MODEL_ROLE} (options: auto, micro, compact, gemma_cpu, llama_cpu)"))
-                elif op == "/undo":
-                    cmd_undo(force="--force" in rest)
-                elif op == "/edit" and len(rest) >= 3:
-                    cmd_edit(rest[0], find_text=rest[1], replace_text=rest[2], replace_all="--all" in rest[3:])
-                elif op == "/verify":
-                    cmd_verify(rest[0] if rest else ".")
-                elif op == "/review":
-                    cmd_review(rest[0] if rest else ".", with_ai="--ai" in rest[1:])
-                elif op == "/sec-audit":
-                    cmd_sec_audit(rest[0] if rest else ".")
-                elif op == "/read" and rest:
-                    try:
-                        lo = int(rest[1]) if len(rest) > 1 else 1
-                        hi = int(rest[2]) if len(rest) > 2 else lo + 120
-                    except ValueError:
-                        print(red("Usage: /read <file> [start_line] [end_line]"))
-                        continue
-                    r = tools.read_workspace_file(rest[0], lo, hi)
-                    print(r["content"] if r["ok"] else red(r["error"]))
-                elif op == "/grep" and rest:
-                    try:
+                            tgt = Path(rest[0]).expanduser().resolve() if rest else Path.cwd()
+                            acts = ws_agent.parse_file_actions(_LAST_AI_REPLY)
+                            if not acts:
+                                print(yellow("No file blocks found in the last reply."))
+                            else:
+                                rep = ws_agent.apply_file_actions(acts, tgt, allow_outside_target=True)
+                                _print_workspace_apply_summary(rep)
+                    elif op == "/model":
+                        if rest:
+                            CPU_MODEL_ROLE = rest[0].strip()
+                            print(green(f"Active local CPU model role -> {CPU_MODEL_ROLE}"))
+                        else:
+                            print(cyan(f"Current local CPU model role: {CPU_MODEL_ROLE} (options: auto, micro, compact, gemma_cpu, llama_cpu)"))
+                    elif op == "/undo":
+                        cmd_undo(force="--force" in rest)
+                    elif op == "/edit" and len(rest) >= 3:
+                        cmd_edit(rest[0], find_text=rest[1], replace_text=rest[2], replace_all="--all" in rest[3:])
+                    elif op == "/verify":
+                        cmd_verify(rest[0] if rest else ".")
+                    elif op == "/review":
+                        cmd_review(rest[0] if rest else ".", with_ai="--ai" in rest[1:])
+                    elif op == "/sec-audit":
+                        cmd_sec_audit(rest[0] if rest else ".")
+                    elif op == "/decepticon":
+                        assist_dir = str(TRAINING / "assist")
+                        if assist_dir not in sys.path:
+                            sys.path.insert(0, assist_dir)
+                        from decepticon import cli as decepticon_cli  # noqa: E402
+                        try:
+                            decepticon_cli.main(rest if rest else ["status"])
+                        except SystemExit:
+                            pass
+                    elif op == "/read" and rest:
+                        try:
+                            lo = int(rest[1]) if len(rest) > 1 else 1
+                            hi = int(rest[2]) if len(rest) > 2 else lo + 120
+                        except ValueError:
+                            print(red("Usage: /read <file> [start_line] [end_line]"))
+                            continue
+                        r = tools.read_workspace_file(rest[0], lo, hi)
+                        print(r["content"] if r["ok"] else red(r["error"]))
+                    elif op == "/grep" and rest:
                         r = tools.grep_workspace(rest[0], rest[1] if len(rest) > 1 else ".")
                         print("\n".join(r["lines"]) if r["lines"] else dim("No matches."))
-                    except Exception as exc:
-                        print(red(f"Grep failed: {exc}"))
-                elif op == "/office" and len(rest) >= 2:
-                    print(json.dumps(tools.run_office_action(rest[0], rest[1], {}), indent=2))
-                elif op == "/style":
-                    act = rest[0] if rest else "show"
-                    if act == "remember":
-                        k, v = None, (" ".join(rest[1:]) if len(rest) > 1 else None)
-                    elif act == "set":
-                        k = rest[1] if len(rest) > 1 else None
-                        v = " ".join(rest[2:]) if len(rest) > 2 else None
+                    elif op == "/office" and len(rest) >= 2:
+                        print(json.dumps(tools.run_office_action(rest[0], rest[1], {}), indent=2))
+                    elif op == "/style":
+                        act = rest[0] if rest else "show"
+                        if act == "remember":
+                            k, v = None, (" ".join(rest[1:]) if len(rest) > 1 else None)
+                        elif act == "set":
+                            k = rest[1] if len(rest) > 1 else None
+                            v = " ".join(rest[2:]) if len(rest) > 2 else None
+                        else:
+                            k, v = None, None
+                        print(json.dumps(tools.manage_style(act, k, v), indent=2))
+                    elif op == "/memory":
+                        print(f"\n  {memory.command(line, input)}\n")
+                    elif op == "/pipeline":
+                        cmd_pipeline(rest[0] if rest else "status")
+                    elif op == "/mesh":
+                        cmd_mesh(rest[0] if rest else "status")
                     else:
-                        k, v = None, None
-                    print(json.dumps(tools.manage_style(act, k, v), indent=2))
-                elif op == "/pipeline":
-                    cmd_pipeline(rest[0] if rest else "status")
-                elif op == "/mesh":
-                    cmd_mesh(rest[0] if rest else "status")
-                else:
-                    print(yellow(f"Unknown or incomplete command: {line}. Try /help."))
+                        print(yellow(f"Unknown or incomplete command: {line}. Try /help."))
+                except Exception as exc:
+                    print(red(f"Command failed: {exc}"))
                 continue
 
             # Default: sums and the time at once, work on files through the agent, anything else as chat
             quick = agent.instant(line)
             if quick is not None:
                 print(f"\n  {bold(quick)}\n")
-            elif agent.wants_agent(line):
+            elif not memory.is_note(line) and (agent.wants_agent(line) or _has_mention(line)):
                 cmd_agent(line)
             else:
                 cmd_ask(line)
@@ -1281,6 +1667,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-m", "--model", dest="model_role", default=CPU_MODEL_ROLE, help="Local CPU model role when using CPU/auto fallback (auto, micro, compact, gemma_cpu, llama_cpu)")
     p.add_argument("-p", "--print", dest="print_prompt", help="One-shot verified prompt reply and exit")
     p.add_argument("--verify", action="store_true", help="Enable engine-in-the-loop verification on -p")
+    p.add_argument("-c", "--continue", dest="continue_last", action="store_true", help="Go on with the newest talk held in this folder")
+    p.add_argument("--resume", dest="resume", nargs="?", const="", default=None, metavar="SESSION", help="Go on with an earlier talk: its id or its number in /sessions (no value: the newest here)")
+    p.add_argument("--output-format", dest="output_format", choices=("text", "json", "stream-json"), default="text", help="With -p: json prints one object at the end; stream-json prints every step as it happens, one JSON object per line, and takes answers to its questions as JSON lines on stdin")
+    p.add_argument("--cwd", dest="work_dir", help="With -p: work in this folder")
+    p.add_argument("--tools", dest="force_tools", action="store_true", help="With -p: treat the prompt as work in this folder, so Nalu opens files and runs commands for it")
+    p.add_argument("--no-tools", dest="no_tools", action="store_true", help="With -p: only talk. Nalu opens no file and runs no command")
+    p.add_argument("-y", "--yes", dest="yes_all", action="store_true", help="With -p: do not ask before edits and commands (risky ones still ask)")
     sub = p.add_subparsers(dest="cmd")
 
     s_logo = sub.add_parser("logo", help="Show the Nalu logo and workspace status")
@@ -1321,6 +1714,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     s_undo = sub.add_parser("undo", help="Rollback the most recent transactional `nalu edit` or `nalu code --save`")
     s_undo.add_argument("--force", action="store_true", help="Force undo even if file was modified after Nalu edited it")
+
+    s_srev = sub.add_parser("security-review", help="Review the uncommitted changes of this repo for real security weaknesses")
+    s_srev.add_argument("base", nargs="?", default="", help="A branch or commit to compare with (default: the last commit)")
+    s_srev.add_argument("--fail-on", dest="fail_on", choices=("critical", "high", "medium", "low"))
+    s_srev.add_argument("--json", action="store_true")
+    s_perm = sub.add_parser("permissions", help="Show or change what Nalu may do without asking")
+    s_perm.add_argument("words", nargs="*", help="ask|edits|plan|full, or allow|ask|deny|remove <rule>")
 
     s_ver = sub.add_parser("verify", help="Run deterministic syntax + defensive security + git diff + test checks")
     s_ver.add_argument("target", nargs="?", default=".")
@@ -1433,6 +1833,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_grep.add_argument("path", nargs="?", default=".")
 
     sub.add_parser("git", help="Show git status & diff summary")
+    sub.add_parser("doctor", help="Check every part Nalu needs on this computer")
     sub.add_parser("status", help="Live GPU training, daemon, disk, and all 5 modality checkpoints")
     sub.add_parser("timeline", help="Show the full 7-stage automated sequential master timeline")
 
@@ -1468,13 +1869,16 @@ def build_parser() -> argparse.ArgumentParser:
     ph_test = ph_sub.add_parser("test", help="Verify an SMS/voice task locally against your exact same Nalu AI")
     ph_test.add_argument("message", nargs="+")
     ph_test.add_argument("--channel", choices=("sms", "voice", "call"), default="sms")
+
+    s_dec = sub.add_parser("decepticon", help="Ethical local Decepticon orchestration, fail-closed RoE, OPPLAN DAG, and zero-leak audit")
+    s_dec.add_argument("decepticon_args", nargs=argparse.REMAINDER)
     return p
 
 
 _KNOWN_SUBCOMMANDS = frozenset(
     {
-        "logo", "game", "hunt", "dino", "ask", "agent", "code", "edit", "undo", "verify", "review", "sec-audit",
-        "design", "marketing", "voice", "image", "video", "3d", "office", "web",
+        "doctor", "logo", "game", "hunt", "dino", "ask", "agent", "code", "edit", "undo", "verify", "review", "sec-audit", "security-review", "permissions",
+        "decepticon", "design", "marketing", "voice", "image", "video", "3d", "office", "web",
         "screen", "vault", "style", "read", "grep", "git", "status", "timeline",
         "pipeline", "bench", "mesh", "models", "sms", "call", "phone",
     }
@@ -1489,10 +1893,13 @@ def _normalize_cli_argv(argv: list[str] | None) -> list[str]:
         tok = raw[i]
         if tok in ("-h", "--help", "--version"):
             return raw
-        if tok in ("--backend", "-m", "--model", "-p", "--print"):
+        if tok in ("--backend", "-m", "--model", "-p", "--print", "--output-format", "--cwd"):
             i += 2
             continue
-        if tok.startswith(("--backend=", "--model=", "--print=")) or tok == "--verify":
+        if tok == "--resume":  # its value is optional: a session id or a number, never a word of a request
+            i += 2 if i + 1 < len(raw) and re.fullmatch(r"\d{1,2}|\d{8}-\d{6}-[0-9a-f]{4}", raw[i + 1]) else 1
+            continue
+        if tok.startswith(("--backend=", "--model=", "--print=", "--output-format=", "--resume=", "--cwd=")) or tok in ("--verify", "-c", "--continue", "-y", "--yes", "--no-tools", "--tools"):
             i += 1
             continue
         if tok.startswith("-"):
@@ -1504,6 +1911,151 @@ def _normalize_cli_argv(argv: list[str] | None) -> list[str]:
     return raw
 
 
+def _piped_input(limit: int = 60000) -> str:
+    """What was piped in (`git diff | nalu -p "review this"`). Nothing when the keyboard is the input."""
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return ""
+        import select
+
+        if not select.select([sys.stdin], [], [], 0.3)[0]:  # an open pipe with nothing in it must not hang the call
+            return ""
+        return sys.stdin.read(limit + 1)[:limit]
+    except (OSError, ValueError):
+        return ""
+
+
+def _stream_mode(prompt: str, *, acts: bool, auto_yes: bool) -> int:
+    """Every step as one JSON object per line on stdout, for a program that draws the work (the desktop app).
+
+    A question to the user is the line {"type": "ask", "id": n, "question": ...}; the answer comes back on stdin as
+    {"id": n, "answer": "y" | "n" | "a"}. A closed stdin, or anything else, counts as no.
+    """
+    import contextlib
+
+    real = sys.stdout
+    lock = threading.Lock()
+
+    def send(event: dict[str, Any]) -> None:
+        with lock:
+            real.write(json.dumps(event, ensure_ascii=False) + "\n")
+            real.flush()
+
+    asked = 0
+
+    def ask(question: str, choices: str = "") -> str:
+        nonlocal asked
+        asked += 1
+        send({"type": "ask", "id": asked, "question": question})
+        while True:
+            try:
+                line = sys.stdin.readline()
+            except (OSError, ValueError):
+                return "n"
+            if not line:
+                return "n"
+            try:
+                said = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(said, dict) and said.get("id") == asked:
+                return str(said.get("answer") or "n").strip().lower()[:1] or "n"
+
+    t0 = time.monotonic()
+    out: dict[str, Any] = {"type": "result", "session": _SESSION.id if _SESSION else "", "folder": str(Path.cwd())}
+    no = perms.never(prompt)
+    with open(os.devnull, "w", encoding="utf-8") as quiet, contextlib.redirect_stdout(quiet):
+        if no:
+            send({"type": "text", "text": perms.decline(no)})
+            out.update(ok=False, state="declined", reply=perms.decline(no))
+        elif acts:
+            mark = session.edit_mark(code_eng.BACKUP_DIR)
+            res = agent.run_task(prompt, before=_CPU_CHAT_HISTORY, role=CPU_MODEL_ROLE.strip() or "auto", yes=auto_yes, ask=ask, on_event=send)
+            if _SESSION is not None:
+                _SESSION.add(prompt, res.get("answer") or res.get("state") or "", kind="job", changed=res.get("changed") or [])
+            changes = [{"path": path, "diff": diff[:20000]} for path, diff in session.diff_since(mark, code_eng.BACKUP_DIR)]
+            out.update(ok=bool(res.get("ok")), state=res.get("state"), reply=res.get("answer") or "", changed=res.get("changed") or [], commands=res.get("commands") or 0, changes=changes)
+            if res.get("error"):
+                out["error"] = res["error"]
+        else:
+            send({"type": "start", "task": prompt, "folder": str(Path.cwd()), "mode": "chat", "model": ""})
+            res = _ask_local_cpu(prompt, notes=memory.recall(prompt), on_chunk=lambda piece: send({"type": "text", "text": piece}))
+            reply = str(res.get("reply") or "").strip()
+            if reply and _SESSION is not None:
+                _SESSION.add(prompt, reply)
+                memory.save(prompt, reply)
+            out.update(ok=bool(reply), state="done" if reply else "error", reply=reply)
+            if not reply:
+                out["error"] = str(res.get("error") or "no reply")
+    out["seconds"] = round(time.monotonic() - t0, 2)
+    send(out)
+    return 0 if out["ok"] else 1
+
+
+def _print_mode(args: argparse.Namespace) -> int:
+    """`nalu -p`: one request, the reply on stdout, the exit code says whether it worked. For scripts and pipes."""
+    global _SESSION
+    prompt = args.print_prompt
+    piped = _piped_input()
+    if piped.strip():
+        prompt = f"{prompt.strip()}\n\nThis was piped in:\n{piped}".strip()
+    if not prompt.strip():
+        print(red("Error: prompt cannot be empty."), file=sys.stderr)
+        return 2
+    as_json = args.output_format == "json"
+    if args.work_dir:
+        try:
+            os.chdir(Path(args.work_dir).expanduser())
+        except OSError as exc:
+            print(red(f"Error: cannot work in {args.work_dir}: {exc}"), file=sys.stderr)
+            return 2
+    if args.continue_last or args.resume is not None:
+        found = session.load_session(args.resume or "", Path.cwd())
+        if found is None and args.resume:
+            print(red(f"No talk called {args.resume}."), file=sys.stderr)
+            return 2
+        _begin_session(found)  # --continue with nothing to continue simply starts the first talk here
+    else:
+        _begin_session()
+    acts = not args.no_tools and not args.verify and not memory.is_note(prompt) and (args.force_tools or agent.wants_agent(args.print_prompt) or _has_mention(args.print_prompt))
+    if args.output_format == "stream-json":
+        return _stream_mode(prompt, acts=acts, auto_yes=args.yes_all)
+    if not as_json:
+        return cmd_agent(prompt, auto_yes=args.yes_all) if acts else cmd_ask(prompt, deep_verify=args.verify)
+    import contextlib
+    import io
+
+    shown = io.StringIO()  # the steps a person would watch; a script gets them inside the object instead
+    t0 = time.monotonic()
+    out: dict[str, Any] = {"type": "result", "session": _SESSION.id if _SESSION else "", "folder": str(Path.cwd())}
+    no = perms.never(prompt)
+    if no:
+        out.update(ok=False, state="declined", reply=perms.decline(no))
+    elif acts:
+        with contextlib.redirect_stdout(shown):
+            mark = session.edit_mark(code_eng.BACKUP_DIR)
+            res = agent.run_task(prompt, before=_CPU_CHAT_HISTORY, role=CPU_MODEL_ROLE.strip() or "auto", yes=args.yes_all)
+        if _SESSION is not None:
+            _SESSION.add(prompt, res.get("answer") or res.get("state") or "", kind="job", changed=res.get("changed") or [])
+        out.update(ok=bool(res.get("ok")), state=res.get("state"), reply=res.get("answer") or "", changed=res.get("changed") or [], commands=res.get("commands") or 0, edits=len(session.edits_since(mark, code_eng.BACKUP_DIR)))
+        if res.get("error"):
+            out["error"] = res["error"]
+    else:
+        res = _chat_backend(prompt, deep_verify=args.verify, notes=memory.recall(prompt))
+        reply = str(res.get("reply") or res.get("response") or res.get("text") or "").strip()
+        if reply and _SESSION is not None:
+            _SESSION.add(prompt, reply)
+        out.update(ok=bool(reply) and not res.get("offline"), state="done" if reply else "error", reply=reply)
+        if not reply:
+            out["error"] = str(res.get("error") or "no reply")
+    out["seconds"] = round(time.monotonic() - t0, 2)
+    steps = [ln.strip() for ln in re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", shown.getvalue()).splitlines() if ln.strip()]
+    if steps:
+        out["steps"] = steps[:200]
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0 if out["ok"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     global BACKEND_MODE, CPU_MODEL_ROLE
     parser = build_parser()
@@ -1512,11 +2064,10 @@ def main(argv: list[str] | None = None) -> int:
     CPU_MODEL_ROLE = args.model_role
 
     if args.print_prompt is not None:
-        if not args.print_prompt.strip():
-            print(red("Error: prompt cannot be empty."))
-            return 2
-        return cmd_ask(args.print_prompt, deep_verify=args.verify)
+        return _print_mode(args)
     if not args.cmd:
+        if args.continue_last or args.resume is not None:
+            return run_repl(resume=args.resume or "")
         return run_repl()
 
     if args.cmd == "logo":
@@ -1530,6 +2081,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
     if args.cmd == "ask":
+        if not args.json and not args.verify and not memory.is_note(" ".join(args.prompt)) and agent.wants_agent(" ".join(args.prompt)):
+            return cmd_agent(" ".join(args.prompt))
         return cmd_ask(" ".join(args.prompt), deep_verify=args.verify, raw_json=args.json)
     if args.cmd == "agent":
         return cmd_agent(" ".join(args.task), auto_yes=args.yes)
@@ -1561,6 +2114,17 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_review(args.target, with_ai=args.with_ai, as_json=args.json)
     if args.cmd == "sec-audit":
         return cmd_sec_audit(args.target, fail_on=args.fail_on, as_json=args.json)
+    if args.cmd == "security-review":
+        return cmd_security_review(args.base, as_json=args.json, fail_on=args.fail_on)
+    if args.cmd == "permissions":
+        print(agent.permissions_command(" ".join(args.words)))
+        return 0
+    if args.cmd == "decepticon":
+        assist_dir = str(TRAINING / "assist")
+        if assist_dir not in sys.path:
+            sys.path.insert(0, assist_dir)
+        from decepticon import cli as decepticon_cli  # noqa: E402
+        return decepticon_cli.main(args.decepticon_args if args.decepticon_args else ["status"])
     if args.cmd == "design":
         return cmd_design(args)
     if args.cmd == "marketing":
@@ -1630,6 +2194,8 @@ def main(argv: list[str] | None = None) -> int:
         if res.get("diffStat"):
             print(res["diffStat"])
         return 0 if res["ok"] else 1
+    if args.cmd == "doctor":
+        return cmd_doctor()
     if args.cmd == "status":
         return cmd_status()
     if args.cmd == "timeline":

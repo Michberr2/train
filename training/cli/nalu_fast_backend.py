@@ -150,6 +150,64 @@ def _stop_managed_pid(port: int = DEFAULT_WARM_PORT) -> None:
         pass
 
 
+_HELD: set[int] = set()
+
+
+def _users_dir(port: int) -> Path:
+    return RUNS / f"nalu-warm-{port}.users"
+
+
+def _hold(port: int) -> None:
+    """Notes that this window uses the server, so another window that closes leaves it running."""
+    try:
+        d = _users_dir(port)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / str(os.getpid())).write_text("", encoding="utf-8")
+    except OSError:
+        pass
+    if port not in _HELD:
+        _HELD.add(port)
+        atexit.register(_let_go, port)
+
+
+def _other_users(port: int) -> bool:
+    """True while another live process still uses the server. Notes left by processes that are gone are cleared."""
+    found = False
+    try:
+        notes = list(_users_dir(port).iterdir())
+    except OSError:
+        return False
+    for note in notes:
+        try:
+            pid = int(note.name)
+        except ValueError:
+            continue
+        if pid == os.getpid():
+            continue
+        try:
+            os.kill(pid, 0)
+            found = True
+        except PermissionError:
+            found = True
+        except OSError:
+            try:
+                note.unlink()
+            except OSError:
+                pass
+    return found
+
+
+def _let_go(port: int) -> None:
+    """At exit: stops the server only when no other window uses it and it is not in the middle of a reply."""
+    try:
+        (_users_dir(port) / str(os.getpid())).unlink(missing_ok=True)
+    except OSError:
+        pass
+    if _other_users(port) or _answering(port):
+        return
+    _stop_managed_pid(port)
+
+
 def stop_warm_server() -> bool:
     """Stop the persistent warm Nalu fast CPU server if running."""
     RUNS.mkdir(parents=True, exist_ok=True)
@@ -212,10 +270,8 @@ def ensure_warm_cpu_server(
         here = _managed_device(port)
         return here in ("", device) or here == "gpu" and _answering(port)  # a crawling CPU server is replaced even in the middle of a reply
 
-    if fresh:
-        _stop_managed_pid(port)
     existing = probe_warm_server(port)
-    if fits(existing):
+    if not fresh and fits(existing):
         return {
             "url": existing["url"],
             "role": existing["role"] or requested,
@@ -227,6 +283,8 @@ def ensure_warm_cpu_server(
     with LOCK_FILE.open("w", encoding="utf-8") as lk:
         fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
         try:
+            if fresh:
+                _stop_managed_pid(port)
             existing = probe_warm_server(port)
             if fits(existing):
                 return {
@@ -293,12 +351,12 @@ def ensure_warm_cpu_server(
             finally:
                 lf.close()
 
-            if chosen_port == port:
-                _pid_file(port).write_text(f"{proc.pid}\n{requested}\n", encoding="utf-8")
+            _pid_file(chosen_port).write_text(f"{proc.pid}\n{requested}\n", encoding="utf-8")
 
             deadline = time.monotonic() + timeout_sec
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
+                    _pid_file(chosen_port).unlink(missing_ok=True)
                     raise RuntimeError(f"Warm llama-server exited early (rc={proc.returncode}). Inspect {LOG_FILE}")
                 st = probe_warm_server(chosen_port, timeout=0.6)
                 if st is not None:
@@ -310,6 +368,15 @@ def ensure_warm_cpu_server(
                         "coldBoot": True,
                     }
                 time.sleep(0.25)
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            _pid_file(chosen_port).unlink(missing_ok=True)
             raise RuntimeError(f"Timed out waiting for warm llama-server '{requested}' on port {chosen_port}")
         finally:
             fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
@@ -409,7 +476,7 @@ def agent_server(role: str = "auto") -> dict[str, Any]:
     if role == "auto" and "compact" in reg["roles"] and hub.is_role_downloaded(reg, "compact") and _pick_device(6.5, AGENT_PORT) == "gpu":
         try:
             srv = ensure_warm_cpu_server("compact", port=AGENT_PORT)
-            atexit.register(_stop_managed_pid, AGENT_PORT)
+            _hold(AGENT_PORT)
             return srv
         except Exception:
             pass

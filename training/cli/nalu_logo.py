@@ -13,7 +13,7 @@ import shutil
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 try:
     import termios
@@ -116,6 +116,28 @@ def yellow(s: str, *, force_color: bool | None = None) -> str:
 TAGLINE = "Your guard wolf. Not their cash cow."
 
 
+BULLET = "⏺"  # starts a reply and each step of a job
+ELBOW = "⎿"  # the outcome of the step above it
+MODE_SIGN = {"ask": "?", "edits": "⏵⏵", "plan": "⏸", "full": "⏵⏵⏵"}
+MODE_TONE = {"ask": "muted", "edits": "good", "plan": "eye", "full": "warn"}
+
+
+def panel(title: str, rows: list[str], *, width: int | None = None, force_color: bool | None = None) -> str:
+    """A rounded box around lines that may already be coloured. Lines that are too long are cut, never wrapped."""
+    room = max(24, min((term_width() if width is None else width) - 3, 110))
+    title = sanitize_terminal_text(title)[: room - 6]
+    seen = [_ANSI_RE.sub("", r) for r in rows]
+    inner = min(room - 2, max([len(title) + 3, *(len(r) + 2 for r in seen), 40]))
+    line = lambda t: tone("line", t, force_color=force_color)  # noqa: E731
+    out = [line("╭─ ") + tone("ink", title, bold_on=True, force_color=force_color) + line(" " + "─" * max(0, inner - len(title) - 3) + "╮")]
+    for styled, text in zip(rows, seen):
+        if len(text) > inner - 2:
+            styled = text = text[: inner - 3] + "…"
+        out.append(f"{line('│')} {styled}{' ' * (inner - 2 - len(text))} {line('│')}")
+    out.append(line("╰" + "─" * inner + "╯"))
+    return "\n".join(out)
+
+
 def _pick_logo(w: int, compact: bool) -> tuple[str, ...]:
     """The largest version of the logo that fits."""
     if not compact and w >= brand.width(art.LOCKUP) + 4:
@@ -130,11 +152,12 @@ def fact(label: str, value: str, *, force_color: bool | None = None) -> str:
 
 
 def _below_logo(version: str, subtitle: str, info: list[str] | None, w: int, force_color: bool | None) -> str:
-    rows = ["", "  " + tone("text", subtitle, bold_on=True, force_color=force_color)]
-    rows.append("  " + tone("muted", f"Nalu CLI v{version}", force_color=force_color))
-    if info:
-        rows += ["", *(f"  {ln}" for ln in info)]
-    return "\n".join([*rows, ""])
+    """The start box, as terminal agents have it: the name and version on the frame, the facts inside, the tip under it."""
+    info = list(info or [])
+    cut = info.index("") if "" in info else len(info)
+    inside = [tone("text", subtitle, bold_on=True, force_color=force_color), *([""] if info[:cut] else []), *info[:cut]]
+    box = panel(f"Nalu CLI v{version}", inside, width=w, force_color=force_color)
+    return "\n".join(["", *(f"  {ln}" for ln in box.splitlines()), *(f"  {ln}" if ln else "" for ln in info[cut:]), ""])
 
 
 def render_nalu_logo(
@@ -187,6 +210,7 @@ class ShootingStarSpinner:
         self._thread: threading.Thread | None = None
         self._t0 = 0.0
         self._tall = False
+        self._cursor_hidden = False
 
     def __enter__(self) -> "ShootingStarSpinner":
         self._t0 = time.monotonic()
@@ -194,6 +218,7 @@ class ShootingStarSpinner:
             size = shutil.get_terminal_size()
             self._tall = size.lines >= self._ROWS + 4 and size.columns >= 44
             brand.ground()
+            self._cursor_hidden = True
             sys.stdout.write("\033[?25l" + ("\n" * (self._ROWS + 1) + f"\033[{self._ROWS}A" if self._tall else ""))
             sys.stdout.flush()
             self._thread = threading.Thread(target=self._run, daemon=True)
@@ -224,11 +249,14 @@ class ShootingStarSpinner:
     def stop(self) -> None:
         """Stop and erase the thinking orb immediately (safe to call before __exit__)."""
         self._stop.set()
+        had_thread = self._thread is not None
         if self._thread is not None:
             self._thread.join(timeout=0.5)
             self._thread = None
+        if had_thread or self._cursor_hidden:
+            self._cursor_hidden = False
             try:
-                sys.stdout.write(("\033[1A" if self._tall else "") + "\r\033[J\033[?25h")
+                sys.stdout.write((("\033[1A" if self._tall else "") + "\r\033[J" if had_thread else "") + "\033[?25h")
                 sys.stdout.flush()
             except Exception:
                 pass
@@ -240,6 +268,9 @@ class ShootingStarSpinner:
 def render_hairline(width: int | None = None, *, force_color: bool | None = None) -> str:
     w = min(term_width() if width is None else width, 112)
     return tone("line", "─" * max(20, w), force_color=force_color)
+
+
+WORD_HITS: Callable[[str], list[str]] | None = None  # set by a CLI: what an unfinished @path can become
 
 
 class _MultilineEditorState:
@@ -288,6 +319,19 @@ class _MultilineEditorState:
         self.col = 0
 
     def handle_tab(self) -> None:
+        cur_line = self.lines[self.row]
+        at = re.search(r"(?:^|(?<=\s))@[^\s@]*$", cur_line[: self.col])
+        if at and WORD_HITS is not None:  # an @path, anywhere in the request
+            word = at.group(0)
+            try:
+                hits = WORD_HITS(word)
+            except Exception:
+                hits = []
+            new = hits[0] + ("" if hits[0].endswith("/") else " ") if len(hits) == 1 else os.path.commonprefix(hits) if hits else ""
+            if len(new) > len(word):
+                self.lines[self.row] = cur_line[: at.start()] + new + cur_line[self.col :]
+                self.col = at.start() + len(new)
+            return  # a Tab in the middle of a path never adds spaces
         if self.row == 0 and len(self.lines) == 1 and self.completer:
             cur = self.lines[0]
             if cur.startswith("/") and self.col == len(cur) and " " not in cur:
@@ -468,6 +512,25 @@ def _visual_layout(lines: list[str], cur_row: int, cur_col: int, width: int) -> 
     return total, c_vrow, c_vcol
 
 
+def _box_layout(lines: list[str], cur_row: int, cur_col: int, room: int) -> tuple[list[tuple[bool, str]], int, int]:
+    """The rows of the input box: (starts a typed line, its text), and the row and column the cursor is on."""
+    room = max(8, room)
+    rows: list[tuple[bool, str]] = []
+    c_vrow = c_vcol = 0
+    for i, ln in enumerate(lines):
+        shown = sanitize_terminal_text(ln)
+        if i == cur_row:
+            c_vrow, c_vcol = len(rows) + cur_col // room, cur_col % room
+        rows += [(k == 0, shown[k * room:(k + 1) * room]) for k in range(len(shown) // room + 1)]
+    return rows, c_vrow, c_vcol
+
+
+def mode_badge(mode: str, *, force_color: bool | None = None) -> str:
+    """The permission mode as the status line shows it."""
+    words = {"ask": "ask first", "edits": "accept edits", "plan": "plan only", "full": "full access"}.get(mode, mode)
+    return tone(MODE_TONE.get(mode, "muted"), f"{MODE_SIGN.get(mode, '')} {words}".strip(), force_color=force_color)
+
+
 def _read_multiline_tty(
     *,
     badge: str,
@@ -476,6 +539,9 @@ def _read_multiline_tty(
     status_hint: str,
     history: list[str] | None = None,
     completer: list[str] | None = None,
+    mode: Any = None,
+    on_shift_tab: Any = None,
+    placeholder: str = "",
 ) -> str:
     """Interactive framed multi-line terminal prompt with Shift/Alt+Enter, Ctrl+J, `\\`, `\"\"\"`, and bracketed paste."""
     fd = sys.stdin.fileno()
@@ -486,57 +552,58 @@ def _read_multiline_tty(
     def _render(*, final: bool = False) -> None:
         nonlocal prev_cursor_row
         tw = term_width()
-        w = min(tw, 112)
-        line = render_hairline(w)
+        w = max(24, min(tw - 1, 112))
+        room = w - 6  # "│ ❯ " before the text and " │" after it
+        edge = lambda t: tone("line", t)  # noqa: E731
         buf: list[str] = ["\033[?2026h"]
         if prev_cursor_row > 0:
             buf.append(f"\033[{prev_cursor_row}A")
         buf.append("\r\033[J")
-        buf.append(line + "\r\n")
-        for idx, ln in enumerate(st.lines):
-            prefix = (
-                f" {tone('blue', '❯', bold_on=True)} "
-                if idx == 0
-                else f" {tone('line', '│')} "
-            )
-            shown = sanitize_terminal_text(ln)
-            # A line that ends exactly at the edge only wraps once something follows it; _visual_layout counts that row.
-            edge = " " if (3 + len(shown)) % max(16, tw) == 0 else ""
-            buf.append(prefix + shown + edge + "\r\n")
-        buf.append(line)
         if final:
-            buf.append("\r\n\033[?2026l")
+            # What was sent stays in the scrollback as a plain line, the box goes.
+            for idx, ln in enumerate(st.lines):
+                buf.append((f"{tone('blue', '❯', bold_on=True)} " if idx == 0 else "  ") + tone("text", sanitize_terminal_text(ln)) + "\r\n")
+            buf.append("\033[?2026l")
             sys.stdout.write("".join(buf))
             sys.stdout.flush()
             prev_cursor_row = 0
             return
 
+        rows, c_vrow, c_vcol = _box_layout(st.lines, st.row, st.col, room)
+        buf.append(edge("╭" + "─" * (w - 2) + "╮") + "\r\n")
+        empty = not st.text() and bool(placeholder)
+        for idx, (_, chunk) in enumerate(rows):
+            lead = f"{tone('blue', '❯', bold_on=True)} " if idx == 0 else "  "
+            body = tone("muted", placeholder[:room]) + " " * max(0, room - len(placeholder)) if empty else chunk + " " * (room - len(chunk))
+            buf.append(f"{edge('│')} {lead}{body} {edge('│')}\r\n")
+        buf.append(edge("╰" + "─" * (w - 2) + "╯"))
+
+        now = (mode() if callable(mode) else mode) or ""
         meta_parts = [p for p in (badge, model_hint, cwd_hint) if p]
-        meta_left = sanitize_terminal_text(" · ".join(meta_parts))[: max(10, w - 4)]
+        meta_left = sanitize_terminal_text(" · ".join(meta_parts))
         right_hint = (
             f"{len(st.lines)} lines · Enter send · Ctrl+J/Alt+Enter newline"
             if len(st.lines) > 1
             else sanitize_terminal_text(status_hint)
         )
-        if len(meta_left) + len(right_hint) + 4 > w:
+        sign = f"{MODE_SIGN.get(now, '')} {now}".strip() if now else ""
+        words = {"ask": "ask first", "edits": "accept edits", "plan": "plan only", "full": "full access"}.get(now, now)
+        used = (len(f"{MODE_SIGN.get(now, '')} {words}".strip()) + 3) if now else 0
+        meta_left = meta_left[: max(10, w - 4 - used)]
+        if used + len(meta_left) + len(right_hint) + 4 > w:
             right_hint = ""
-        gap = max(2, w - len(meta_left) - len(right_hint) - 2) if right_hint else 0
+        gap = max(2, w - used - len(meta_left) - len(right_hint) - 2) if right_hint else 0
         footer = (
-            f" {slate(meta_left)}"
-            + ((" " * gap) + slate(right_hint) if right_hint else "")
+            "  "
+            + (mode_badge(now) + slate(" · ") if sign else "")
+            + slate(meta_left)
+            + ((" " * (gap - 1)) + slate(right_hint) if right_hint else "")
         )
         buf.append("\r\n" + footer)
 
-        in_rows, c_vrow, c_vcol = _visual_layout(st.lines, st.row, st.col, tw)
-        footer_row_idx = 1 + in_rows + 1
+        footer_row_idx = len(rows) + 2
         target_row_idx = 1 + c_vrow
-        up = footer_row_idx - target_row_idx
-        if up > 0:
-            buf.append(f"\033[{up}A")
-        buf.append("\r")
-        if c_vcol > 0:
-            buf.append(f"\033[{c_vcol}C")
-        buf.append("\033[?2026l")
+        buf.append(f"\033[{footer_row_idx - target_row_idx}A\r\033[{4 + c_vcol}C\033[?2026l")
         sys.stdout.write("".join(buf))
         sys.stdout.flush()
         prev_cursor_row = target_row_idx
@@ -618,6 +685,9 @@ def _read_multiline_tty(
                 st.kill_prev_word()
             elif key == "\t":
                 st.handle_tab()
+            elif key == "\x1b[Z":
+                if on_shift_tab is not None:
+                    on_shift_tab()
             elif not key.startswith("\x1b") and ord(key[0]) >= 32:
                 st.insert_text(key)
 
@@ -642,8 +712,14 @@ def pro_prompt_input(
     status_hint: str = "Enter send · Alt+Enter/Ctrl+J/\\ newline · /help",
     history: list[str] | None = None,
     completer: list[str] | None = None,
+    mode: Any = None,
+    on_shift_tab: Any = None,
+    placeholder: str = "",
 ) -> str:
-    """Professional framed multi-line terminal input prompt with horizontal lines above & below and `❯`."""
+    """The input box: a rounded frame with `❯`, and a status line under it (mode, model, folder, keys).
+
+    mode is the permission mode or a function that returns it; on_shift_tab is called when Shift+Tab is pressed.
+    """
     if is_tty() and sys.stdin.isatty() and termios is not None and tty is not None:
         return _read_multiline_tty(
             badge=badge,
@@ -652,6 +728,9 @@ def pro_prompt_input(
             status_hint=status_hint,
             history=history,
             completer=completer,
+            mode=mode,
+            on_shift_tab=on_shift_tab,
+            placeholder=placeholder,
         )
     first = input(f"{badge} > ")
     if first.endswith("\\"):
@@ -723,8 +802,9 @@ def _light_code(line: str, lang: str, force_color: bool | None) -> str:
 class ReplyFormatter:
     """Turns a reply into readable terminal lines, one at a time, so it can be shown while it is still arriving."""
 
-    def __init__(self, *, force_color: bool | None = None) -> None:
+    def __init__(self, *, force_color: bool | None = None, bullet: bool = False) -> None:
         self._color = force_color
+        self._bullet = bullet  # the first line shown starts with the reply bullet
         self._room = min(term_width() - 4, 92)
         self._lang: str | None = None  # the language of the code block being read, None outside one
         self._pending = ""
@@ -775,6 +855,9 @@ class ReplyFormatter:
         out = self._grid() + self._line(raw)
         if out:
             self._blank = not out[-1]
+        if self._bullet and out and out[0].startswith("  ") and out[0].strip():
+            self._bullet = False
+            out[0] = self._t("ice", BULLET) + " " + out[0][2:]
         return out
 
     def _line(self, raw: str) -> list[str]:
@@ -826,7 +909,7 @@ class LiveReply:
 
     def __init__(self, label: str = "Thinking") -> None:
         self._spin = ShootingStarSpinner(label)
-        self._fmt = ReplyFormatter()
+        self._fmt = ReplyFormatter(bullet=True)
         self._rows = 0  # rows of the unfinished line now on screen
         self.opened = False
 
@@ -866,9 +949,9 @@ class LiveReply:
         self._draw(self._fmt.finish())
 
 
-def format_cli_markdown(text: str, *, force_color: bool | None = None) -> str:
+def format_cli_markdown(text: str, *, force_color: bool | None = None, bullet: bool = False) -> str:
     """A whole reply, formatted for reading."""
-    fmt = ReplyFormatter(force_color=force_color)
+    fmt = ReplyFormatter(force_color=force_color, bullet=bullet)
     return (fmt.feed(text) + fmt.finish()).rstrip("\n")
 
 

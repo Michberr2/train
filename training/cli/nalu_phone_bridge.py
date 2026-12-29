@@ -435,23 +435,30 @@ def serve_bridge(port: int = DEFAULT_BRIDGE_PORT, *, tunnel: bool = False) -> in
                 self._send(401, {"ok": False, "error": "Unauthorized"})
                 return
             try:
-                length = min(int(self.headers.get("Content-Length") or "0"), 100_000)
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                raw_len = int(self.headers.get("Content-Length") or "0")
+                if raw_len < 0 or raw_len > 100_000:
+                    raise ValueError("Content-Length out of range")
+                body = json.loads(self.rfile.read(raw_len).decode("utf-8"))
+                if not isinstance(body, dict):
+                    raise ValueError("JSON body must be an object")
             except Exception:
                 self._send(400, {"ok": False, "error": "Invalid JSON"})
                 return
             if not body.get("ownerVerified"):
                 self._send(403, {"ok": False, "error": "Owner verification required"})
                 return
-            res = execute_owner_message(
-                str(body.get("message") or ""),
-                channel=str(body.get("channel") or "sms"),
-                sender=str(body.get("sender") or ""),
-                environment=str(body.get("environment") or ""),
-                history=body.get("history") if isinstance(body.get("history"), list) else None,
-                owner_verified=True,
-            )
-            self._send(200 if res.get("ok") else 400, res)
+            try:
+                res = execute_owner_message(
+                    str(body.get("message") or ""),
+                    channel=str(body.get("channel") or "sms"),
+                    sender=str(body.get("sender") or ""),
+                    environment=str(body.get("environment") or ""),
+                    history=body.get("history") if isinstance(body.get("history"), list) else None,
+                    owner_verified=True,
+                )
+                self._send(200 if res.get("ok") else 400, res)
+            except Exception as exc:
+                self._send(500, {"ok": False, "error": str(exc)})
 
     server = ThreadingHTTPServer(("127.0.0.1", port), _Handler)
     cf_proc = None
@@ -488,6 +495,14 @@ def serve_bridge(port: int = DEFAULT_BRIDGE_PORT, *, tunnel: bool = False) -> in
         server.server_close()
         if cf_proc is not None and cf_proc.poll() is None:
             cf_proc.terminate()
+            try:
+                cf_proc.wait(timeout=3)
+            except Exception:
+                cf_proc.kill()
+                try:
+                    cf_proc.wait(timeout=2)
+                except Exception:
+                    pass
     return 0
 
 

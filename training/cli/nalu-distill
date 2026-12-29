@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""nalu-distill: CLI inspector & runner for Project Prism Multi-Teacher Frontier Distillation."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+TRAINING = Path(__file__).resolve().parents[1]
+PYTHON = TRAINING / ".venv-mlx" / "bin" / "python"
+DISTILL_DIR = TRAINING / "assist" / "frontier_distill"
+DISTILL_DATA = TRAINING / "local-data" / "nalu-frontier-distill-v1"
+DIAG = TRAINING / "diagnostics"
+
+
+def _read(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _latest_bench() -> dict:
+    for name in (
+        "nalu-frontier-distill-benchmark-v4.json",
+        "nalu-frontier-distill-benchmark-v3.json",
+        "nalu-frontier-distill-benchmark-v2.json",
+        "nalu-frontier-distill-benchmark-v1.json",
+    ):
+        p = DIAG / name
+        if p.is_file():
+            d = _read(p)
+            if d:
+                d["_file"] = name
+                return d
+    return {}
+
+
+def main(argv: list[str]) -> int:
+    cmd = argv[1] if len(argv) > 1 else "status"
+    rest = argv[2:]
+    if cmd == "status":
+        ver = _read(DISTILL_DATA / "verification-receipt.json")
+        integ = _read(DISTILL_DATA / "pipeline-integration-receipt.json")
+        proof = _read(TRAINING / "runs" / "nalu-v8-frontier-distill-cpu-verify-v1" / "proof-receipt.json")
+        mm_proof = _read(TRAINING / "runs" / "nalu-multimodal-nano-banana-cpu-proof-v1" / "proof-receipt.json")
+        nb_man = _read(DISTILL_DATA / "nano-banana-vision" / "vision_manifest.json")
+        upcycle = _read(DIAG / "nalu-v8-growth-upcycle-proof-v1.json")
+        bench = _latest_bench()
+        mt = _read(DIAG / "nalu-multiturn-live-eval-v2.json") or _read(DIAG / "nalu-multiturn-live-eval-v1.json")
+        vd_human = _read(DISTILL_DATA / "voice-demos" / "nalu_dessa_human_ai_duplex.json")
+        vd_a2a = _read(DISTILL_DATA / "voice-demos" / "nalu_dessa_ai_to_ai_duplex.json")
+        vd_cmp = _read(DISTILL_DATA / "voice-demos" / "nalu_voice_compare_receipt.json")
+        vd_sooth = _read(DISTILL_DATA / "voice-demos" / "nalu_haven_psychoacoustic_receipt.json")
+        v_corpus = _read(DISTILL_DATA / "dessa-voice-corpus-v1" / "manifest.json")
+        v_proof = _read(TRAINING / "runs" / "nalu-voice-dessa-duplex-cpu-proof-v1" / "proof-receipt.json")
+        v_cands = _read(TRAINING / "media" / "fastpath" / "voice_candidates.json")
+        dessa_profiles = [
+            v["id"] for v in (v_cands.get("voices") or [])
+            if isinstance(v, dict) and str(v.get("id", "")).startswith(("nalu-dessa-", "nalu-haven-", "nalu-harbor-"))
+        ]
+        kokoro_ok = (TRAINING / "source-data" / "kokoro-onnx-v1" / "kokoro-v1.0.onnx").is_file()
+        voice_launcher_ok = (TRAINING / "experiments" / "pod-v2-frontier" / "run_nalu_voice_dessa_duplex_pipeline.py").is_file()
+        v_dup = v_proof.get("duplexControllerDistill") or {}
+        v_nat = v_proof.get("nativeVoiceAcousticDistill") or {}
+        corpus_ready = bool(v_corpus.get("utteranceCount", 0) >= 24 and v_corpus.get("dialogueCount", 0) >= 10)
+        s_ab = vd_sooth.get("abComparisonVsDessaWarm") or {}
+        s_haven = (vd_sooth.get("naluHavenSoothing") or {}).get("metrics") or {}
+        s_harbor = (vd_sooth.get("naluHarborSoothing") or {}).get("metrics") or {}
+        s_conv = (vd_sooth.get("naluHavenConversational") or {}).get("mix") or {}
+        print(json.dumps({
+            "project": "Project Prism (Gemini Neon + Helium + Carbon + Hydrogen + Nano Banana + Dessa-Class Voice -> Nalu AI)",
+            "textCorpus": {
+                "verifiedSftRows": (ver.get("sft") or {}).get("kept", 0),
+                "sftByTeacher": (ver.get("sft") or {}).get("byTeacher", {}),
+                "verifiedIrpoPairs": (ver.get("irpoPairs") or {}).get("kept", 0),
+                "playbooks": (ver.get("playbooks") or {}).get("count", 0),
+                "textbooks": (ver.get("textbooks") or {}).get("count", 0),
+                "annealShardV8Tokens": (integ.get("annealShard") or {}).get("tokens", 0),
+                "v8SftMergedRows": (integ.get("v8Sft", {}).get("v8Merge") or {}).get("postPrismTrainRows", 0),
+                "nalu30bR4TrainRows": (integ.get("nalu30bR4") or {}).get("trainRows", 0),
+            },
+            "nanoBananaMultimodal": {
+                "images256": nb_man.get("imageCount", 0),
+                "platonicPairs": nb_man.get("platonicPairCount", 0),
+                "videoClips": (nb_man.get("videoDistill") or {}).get("clipCount", 0),
+                "videoShape": (nb_man.get("videoDistill") or {}).get("shape", []),
+            } if nb_man else None,
+            "dessaVoiceDuplex": {
+                "voiceDemos": {
+                    "humanAi": {
+                        "durationSec": (vd_human.get("mix") or {}).get("durationSec", 0.0),
+                        "fullDuplexOverlapMs": (vd_human.get("mix") or {}).get("fullDuplexOverlapMs", 0),
+                        "speakUpMeasuredGainDb": vd_human.get("speakUpMeasuredGainDb", 0.0),
+                        "duplexV4MsPerTick": (vd_human.get("naluDuplexV4Analysis") or {}).get("msPerTick", 0.0),
+                        "whisperNonSilent": bool((vd_human.get("whisperAudioQA") or {}).get("nonSilent", False)),
+                        "whisperTranscriptChars": len((vd_human.get("whisperAudioQA") or {}).get("transcript") or ""),
+                        "clippedSamples": (vd_human.get("whisperAudioQA") or {}).get("clippedSamples", 0),
+                    },
+                    "aiToAi": {
+                        "durationSec": (vd_a2a.get("mix") or {}).get("durationSec", 0.0),
+                        "fullDuplexOverlapMs": (vd_a2a.get("mix") or {}).get("fullDuplexOverlapMs", 0),
+                        "duplexV4MsPerTick": (vd_a2a.get("naluDuplexV4Analysis") or {}).get("msPerTick", 0.0),
+                        "whisperNonSilent": bool((vd_a2a.get("whisperAudioQA") or {}).get("nonSilent", False)),
+                        "whisperTranscriptChars": len((vd_a2a.get("whisperAudioQA") or {}).get("transcript") or ""),
+                        "clippedSamples": (vd_a2a.get("whisperAudioQA") or {}).get("clippedSamples", 0),
+                    },
+                    "nativeCompare": {
+                        "dessaTeacherWer": ((vd_cmp.get("dessaTeacher") or {}).get("qa") or {}).get("wer", -1.0),
+                        "dessaTeacherRtf": (vd_cmp.get("dessaTeacher") or {}).get("rtf", 0.0),
+                        "naluTier250kWer": ((vd_cmp.get("naluNativeV6") or {}).get("qa") or {}).get("wer", -1.0),
+                        "naluTier250kRtf": (vd_cmp.get("naluNativeV6") or {}).get("rtf", 0.0),
+                        "step50kSampleWer": (vd_cmp.get("tier2Step50kReferenceSample") or {}).get("wer", 0.0),
+                    },
+                },
+                "customSoothingVoices": {
+                    "voices": ["nalu-haven", "nalu-harbor"],
+                    "havenWer": float(s_haven.get("wer", -1.0)),
+                    "harborWer": float(s_harbor.get("wer", -1.0)),
+                    "havenWarmthToSibilanceDb": float(s_haven.get("warmthToSibilanceDb", 0.0)),
+                    "harborWarmthToSibilanceDb": float(s_harbor.get("warmthToSibilanceDb", 0.0)),
+                    "warmthGainVsDessaWarmDb": float(s_ab.get("warmthToSibilanceGainDb", 0.0)),
+                    "rmsMatchedSibilanceDeltaDb": float(s_ab.get("rmsMatchedSibilanceDeltaDb", 0.0)),
+                    "havenCrestFactorDb": float(s_haven.get("crestFactorDb", 0.0)),
+                    "harborCrestFactorDb": float(s_harbor.get("crestFactorDb", 0.0)),
+                    "havenWpm": float(s_ab.get("havenWpm", 0.0)),
+                    "conversationalOverlapMs": int(s_conv.get("fullDuplexOverlapMs", 0)),
+                    "allGatesPassed": bool(s_ab.get("gatesPassed") and all(bool(v) for v in (s_ab.get("gatesPassed") or {}).values())),
+                },
+                "dessaVoiceCorpus": {
+                    "ready": corpus_ready,
+                    "utterances": int(v_corpus.get("utteranceCount", 0)),
+                    "utteranceSplit": v_corpus.get("utteranceSplit") or {"train": 0, "val": 0},
+                    "utteranceMeanWer": float(v_corpus.get("utteranceMeanWer", 0.0)),
+                    "utteranceMaxWer": float(v_corpus.get("utteranceMaxWer", 0.0)),
+                    "dialogues": int(v_corpus.get("dialogueCount", 0)),
+                    "dialogueSplit": v_corpus.get("dialogueSplit") or {"train": 0, "val": 0},
+                    "dialogueTotalOverlapMs": int(v_corpus.get("dialogueTotalOverlapMs", 0)),
+                    "allZeroClipped": bool(v_corpus.get("allZeroClipped", False)),
+                },
+                "cpuWeightProof": {
+                    "gpuUntouched": bool(v_proof.get("gpuUntouched", False)),
+                    "duplexTrainLoss": f"{(v_dup.get('trainBefore') or {}).get('loss', 0.0)} -> {(v_dup.get('trainAfter') or {}).get('loss', 0.0)}",
+                    "duplexHeldOutValLoss": f"{(v_dup.get('heldOutValBefore') or {}).get('loss', 0.0)} -> {(v_dup.get('heldOutValAfter') or {}).get('loss', 0.0)}",
+                    "duplexHeldOutTurnAcc": f"{(v_dup.get('heldOutValBefore') or {}).get('turnAcc', 0.0)} -> {(v_dup.get('heldOutValAfter') or {}).get('turnAcc', 0.0)}",
+                    "duplexHeldOutProsodyMse": f"{(v_dup.get('heldOutValBefore') or {}).get('prosodyMse', 0.0)} -> {(v_dup.get('heldOutValAfter') or {}).get('prosodyMse', 0.0)}",
+                    "duplexHeldOutLossImproved": bool(v_dup.get("heldOutLossImproved", False)),
+                    "nativeVoiceTrainLoss": f"{(v_nat.get('trainBefore') or {}).get('total', 0.0)} -> {(v_nat.get('trainAfter') or {}).get('total', 0.0)}",
+                    "nativeVoiceHeldOutValLoss": f"{(v_nat.get('heldOutValBefore') or {}).get('total', 0.0)} -> {(v_nat.get('heldOutValAfter') or {}).get('total', 0.0)}",
+                    "nativeVoiceHeldOutImproved": bool(v_nat.get("heldOutLossImproved", False)),
+                },
+                "gpuVoicePipeline": {
+                    "launcherReady": voice_launcher_ok and kokoro_ok and len(dessa_profiles) >= 3 and corpus_ready,
+                    "selfContainedWithoutExternalDownloads": corpus_ready,
+                    "kokoroCpuTeacherVerified": kokoro_ok,
+                    "dessaVoiceDesignProfiles": dessa_profiles,
+                    "wave6VoiceSftRows": (((ver.get("sft") or {}).get("byShard") or {}).get("neon_dessa_voice_duplex_w6.jsonl") or {}).get("kept", 0),
+                },
+            },
+            "modelGrowthUpcycler": {
+                "sourceParams": (upcycle.get("growth") or {}).get("baseParams"),
+                "grownTotalParams": (upcycle.get("growth") or {}).get("grownTotalParams"),
+                "grownActiveParams": (upcycle.get("growth") or {}).get("grownActiveParams"),
+                "growthFactor": (upcycle.get("growth") or {}).get("growthFactorTotal"),
+                "step0MaxAbsLogitErr": (upcycle.get("parityProof") or {}).get("step0MaxAbsLogitErr"),
+            } if upcycle else None,
+            "cpuWeightProofs": {
+                "textSftValLoss": f"{(proof.get('sft') or {}).get('valLossBefore')} -> {(proof.get('sft') or {}).get('valLossAfter')}",
+                "textIrpoTrainMarginGain": (proof.get("irpo") or {}).get("trainMarginGain"),
+                "visionJepaCosGain": (mm_proof.get("visionJepa") or {}).get("controlledPairGain"),
+                "videoMotionLossReductionPct": (mm_proof.get("videoMotionAdapter") or {}).get("lossReductionPct"),
+            } if proof else None,
+            "liveBenchmark": {
+                "file": bench.get("_file"),
+                "baseline": f"{bench.get('baselinePassed')}/{bench.get('casesTotal')} ({bench.get('baselinePct')}%)",
+                "naluFlow": f"{bench.get('naluFlowPassed')}/{bench.get('casesTotal')} ({bench.get('naluFlowPct')}%)",
+                "byDomain": bench.get("byDomain"),
+            } if bench else None,
+            "liveMultiTurnEval": {
+                "conversations": mt.get("conversations"),
+                "turnsPerSystem": mt.get("turnsPerSystem"),
+                "plainObjective": f"{mt.get('plainObjectivePassed')}/{mt.get('objectiveChecksTotal')} ({mt.get('plainObjectivePct')}%)",
+                "naluFlowObjective": f"{mt.get('naluFlowObjectivePassed')}/{mt.get('objectiveChecksTotal')} ({mt.get('naluFlowObjectivePct')}%)",
+            } if mt else None,
+        }, indent=2))
+        return 0
+    if cmd == "verify":
+        return subprocess.run([str(PYTHON), "-B", str(DISTILL_DIR / "verify_distill_corpus.py"), *rest]).returncode
+    if cmd == "integrate":
+        return subprocess.run([str(PYTHON), "-B", str(DISTILL_DIR / "integrate_nalu_pipelines.py"), *rest]).returncode
+    if cmd == "index":
+        return subprocess.run([str(PYTHON), "-B", str(DISTILL_DIR / "distill_index.py"), "--sync", *rest]).returncode
+    if cmd == "bench":
+        return subprocess.run([str(PYTHON), "-B", str(DISTILL_DIR / "benchmark_nalu_flow.py"), *rest]).returncode
+    if cmd == "multiturn":
+        return subprocess.run([str(PYTHON), "-B", str(DISTILL_DIR / "live_multiturn_eval.py"), *rest]).returncode
+    if cmd == "cpu-proof":
+        return subprocess.run([str(PYTHON), "-B", str(DISTILL_DIR / "prove_cpu_distillation.py"), *rest]).returncode
+    if cmd == "mm-proof":
+        return subprocess.run([str(PYTHON), "-B", str(DISTILL_DIR / "prove_cpu_multimodal_distillation.py"), *rest]).returncode
+    if cmd == "upcycle":
+        return subprocess.run([str(PYTHON), "-B", str(DISTILL_DIR / "upcycle_nalu_model.py"), *rest]).returncode
+    print("Usage: nalu-distill <status|verify|integrate|index|bench|multiturn|cpu-proof|mm-proof|upcycle>", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="/Users/michaelberryii/train/training"
+PY="${ROOT}/.venv-mlx/bin/python"
+if [ ! -x "$PY" ]; then
+  PY="python3"
+fi
+exec "$PY" -B "${ROOT}/assist/decepticon/cli.py" "$@"

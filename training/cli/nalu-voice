@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="/Users/michaelberryii/train"
+exec "$ROOT/training/.venv-mlx/bin/python" -B "$ROOT/training/assist/frontier_distill/nalu_voice_duplex.py" "$@"

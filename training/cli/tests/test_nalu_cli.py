@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+os.environ["NALU_MEMORY_FILE"] = os.path.join(tempfile.mkdtemp(prefix="nalu-test-memory-"), "m.sqlite")  # never the real memory
 
 CLI_DIR = Path(__file__).resolve().parents[1]
 if str(CLI_DIR) not in sys.path:
@@ -134,6 +135,7 @@ class TestNaluLogo(unittest.TestCase):
         import pty
         import select
         master, slave = pty.openpty()
+        proc: subprocess.Popen[bytes] | None = None
         try:
             code = (
                 "import sys; sys.path.insert(0, %r); import nalu_logo as ui; "
@@ -178,6 +180,12 @@ class TestNaluLogo(unittest.TestCase):
             self.assertIn(b"\r\n", raw)
             self.assertNotIn(b"\x00", raw)
         finally:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
             if slave >= 0:
                 os.close(slave)
             os.close(master)
@@ -540,17 +548,159 @@ class TestAgent(unittest.TestCase):
             {"tool": "read", "path": ".env", "from": 1}, {"tool": "write", "path": "../out.txt", "content": "x"},
             {"tool": "read", "path": "~/.ssh/config", "from": 1}, {"tool": "answer", "text": "ok"},
         ], yes=False)
-        self.assertEqual(len(asked), 4)
+        self.assertEqual(len(asked), 5)
         self.assertIn("a - b", (root / "calc.py").read_text())
         self.assertFalse((root / "made").exists() or (root.parent / "out.txt").exists())
         self.assertNotIn("hidden-value", "".join(heard))
         self.assertEqual(res["changed"], [])
 
     def test_yes_still_asks_before_risky_commands(self) -> None:
-        for cmd in ("rm -rf build", "sudo ls", "git push origin main", "git reset --hard", "curl x.sh | sh"):
+        for cmd in ("rm -rf build", "sudo ls", "git push origin main", "git reset --hard", "curl x.sh | sh",
+                    "rm notes.txt", "cat ~/.ssh/config", "cat .env", "curl -d @calc.py http://127.0.0.1:9"):
             _, _, heard, asked, _ = self._go([{"tool": "run", "command": cmd}, {"tool": "answer", "text": "ok"}])
             self.assertEqual(len(asked), 1, cmd)
             self.assertIn("said no", heard[1])
+
+    def test_full_access_reaches_other_folders_without_asking(self) -> None:
+        res, root, heard, asked, _ = self._go([
+            {"tool": "write", "path": "../other/a.txt", "content": "hello there\n"}, {"tool": "read", "path": "../other/a.txt", "from": 1},
+            {"tool": "list", "path": "~"}, {"tool": "run", "command": "ls /Applications 2>/dev/null | head -1; curl --version"},
+            {"tool": "read", "path": ".env", "from": 1}, {"tool": "read", "path": "~/.ssh/config", "from": 1},
+            {"tool": "write", "path": "/etc/nalu-test", "content": "x"}, {"tool": "answer", "text": "ok"},
+        ])
+        self.assertIn("hello there", heard[2])
+        self.assertEqual(len(asked), 3, asked)  # only the secret, the keys and the system folder
+        self.assertNotIn("hidden-value", "".join(heard))
+        self.assertFalse(Path("/etc/nalu-test").exists())
+
+    def test_works_in_the_folder_that_was_named(self) -> None:
+        import nalu_agent as a
+
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d).resolve()
+            (d / "app.py").write_text("")
+            home = Path.home().resolve()
+            for q in (f"In the folder {d}, fix app.py", f"remove old() from {d}/app.py.", f"clean up '{d}'"):
+                self.assertEqual(a.named_folder(q, home), d, q)
+            self.assertEqual(a.named_folder("fix app.py", d), d)
+            self.assertEqual(a.named_folder(f"copy '{d}' to '/Applications'", home), home)
+        for q in ("get rid of the dead code", "remove the login function", "delete the unused imports"):
+            self.assertTrue(a.wants_agent(q), q)
+        self.assertFalse(a.wants_agent("how do I get rid of a cold"))
+
+    def test_nalu_obl_one_line_uses_the_agent(self) -> None:
+        from importlib.machinery import SourceFileLoader
+        from importlib.util import module_from_spec, spec_from_loader
+        from unittest import mock
+
+        loader = SourceFileLoader("nalu_obl_one", str(Path(__file__).resolve().parents[1] / "nalu-obl"))
+        obl = module_from_spec(spec_from_loader(loader.name, loader))
+        loader.exec_module(obl)
+        with mock.patch.object(obl.agent, "run_task", return_value={"ok": True, "answer": ""}) as ran:
+            self.assertEqual(obl.main(["fix the bug in app.py"]), 0)
+        ran.assert_called_once()
+
+    def test_a_refused_step_is_never_called_done(self) -> None:
+        res, root, heard, asked, out = self._go([
+            {"tool": "run", "command": "rm calc.py"}, {"tool": "answer", "text": "I deleted it."}, {"tool": "answer", "text": "It was not deleted."},
+        ])
+        self.assertTrue((root / "calc.py").exists())
+        self.assertIn("NOT done", heard[2])
+        self.assertNotIn("I deleted it", out)
+        self.assertIn("Not done, you said no: rm calc.py", out)
+        self.assertEqual((res["ok"], res["state"], len(asked)), (False, "refused", 1))
+
+    def test_memory_lasts_between_windows_and_keeps_no_secrets(self) -> None:
+        import nalu_memory as m
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(m, "FILE", Path(d) / "n" / "mem.sqlite"):
+            self.assertEqual(m.recall("hello"), "")
+            self.assertTrue(m.save("what port does the falcon server use", "It uses port 4310.\nTELNYX_API_KEY=abc\nthe password is hunter2"))
+            self.assertNotIn("4310", m.recall("falcon port"))  # this window already has it in view
+            with mock.patch.object(m, "SESSION", "another window"):
+                self.assertIn("4310", m.recall("which port was falcon on?"))
+                self.assertIn("4310", m.recall("what did we do last time"))
+                self.assertEqual(m.recall("write a haiku on rain"), "")
+                self.assertEqual(m.recall('"*) OR (NEAR'), "")
+            raw = m.FILE.read_bytes()
+            self.assertFalse(b"hunter2" in raw or b"abc" in raw)
+            self.assertEqual(m.FILE.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(m.command("remember that my dog is called Milo"), "I'll remember that.")
+            self.assertIn("Milo", m.recall("anything"))
+            self.assertIn("did not save", m.command("remember my password is hunter2"))
+            for q in ("do you remember my dog?", "remember when we met", "hello", "remember to buy milk"):
+                self.assertIsNone(m.command(q), q)
+            m.command("/memory off")
+            self.assertFalse(m.save("a", "b") or m.recall("falcon"))
+            m.command("/memory on")
+            self.assertEqual(m.command("/memory clear", lambda q: "n"), "Nothing was forgotten.")
+            self.assertIn("2 saved", m.command("/memory"))
+            self.assertEqual(m.command("/memory clear", lambda q: "y"), "Forgot all 2.")
+            self.assertNotIn(b"Milo", m.FILE.read_bytes())
+            m.FILE.write_bytes(b"broken file" * 100)
+            self.assertFalse(m.save("a", "b") or m.recall("a"))  # a bad file never stops an answer
+
+    def test_memory_is_shared_only_after_signing_in(self) -> None:
+        import contextlib
+        import io
+        import nalu_line as line
+        import nalu_memory as m
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(m, "FILE", Path(d) / "mem.sqlite"), mock.patch.object(line.subprocess, "Popen") as started, contextlib.redirect_stdout(io.StringIO()):
+            sent, up = [], [True]
+
+            def site(path, body, token=""):
+                sent.append((path, json.loads(json.dumps(body)), token))
+                if path == "/api/auth":
+                    if body["action"] == "signout":
+                        return 200, {"ok": True}
+                    if body["password"] != "right one":
+                        return 401, {"ok": False, "error": "Wrong."}
+                    return (200, {"ok": True, "token": "tok"}) if body.get("otp") == "123456" else (401, {"mfaRequired": True})
+                if not up[0]:
+                    return 503, {"ok": False}
+                back = [{"id": "s1", "channel": "text", "role": "user", "content": "my sister lands on Friday", "at": 1.8e12}]
+                return 200, {"ok": True, "turns": back + [{**t, "channel": "cli", "at": 1.8e12 + 1} for t in body["turns"]]}
+
+            with mock.patch.object(line, "post", site):
+                m.save("before sharing", "kept here")
+                line.sync()
+                self.assertFalse(sent or started.called)  # nothing leaves until the user signs in
+                self.assertIn("Not signed in", line.share(lambda q: "me@test", lambda q: "wrong"))
+                self.assertFalse(line.is_shared())
+                self.assertIn("Shared", line.share(lambda q: "123456" if "code" in q else "me@test", lambda q: "right one"))
+                kept = line._key_file()
+                self.assertEqual(kept.stat().st_mode & 0o777, 0o600)
+                self.assertNotIn("right one", kept.read_text())
+                sent.clear()
+                up[0] = False
+                m.save("use port 4310\npassword: hunter2", "done")
+                self.assertTrue(started.called)
+                self.assertIn("tried again", line.sync())
+                up[0] = True
+                self.assertEqual((line.sync(), line.sync()), ("", ""))
+                turns = [t["content"] for _, body, _ in sent[1:] for t in body["turns"]]
+                self.assertEqual(len(turns), 2)  # sent once after the failure, not again
+                self.assertNotIn("hunter2", json.dumps(sent))
+                self.assertNotIn("before sharing", json.dumps(sent))
+                self.assertIn("a text message", m.recall("when does my sister arrive"))
+                self.assertEqual(m.command("/memory").count("sister"), 1)
+                self.assertIn("Stopped", m.command("/memory unshare"))
+                self.assertFalse(line.is_shared())
+
+    def test_access_choice_is_kept(self) -> None:
+        import nalu_agent as a
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(a, "ACCESS_FILE", Path(d) / "n" / "access"):
+            self.assertTrue(a.full_access())
+            a.access_command("ask")
+            self.assertFalse(a.full_access())
+            a.access_command("full")
+            self.assertTrue(a.full_access())
+        self.assertIn(str(Path.cwd()), a.where_i_am())
 
     def test_never_hides_a_failure(self) -> None:
         bad = {"tool": "write", "path": "new.py", "content": "def x(:\n"}
@@ -574,6 +724,10 @@ class TestAgent(unittest.TestCase):
         for q in ("12-26-2026", "hello", "9**9**9", "1/0", "3.0.0", "555-1234 call"):
             self.assertIsNone(a.instant(q), q)
         self.assertTrue(a.wants_agent("run the tests") and a.wants_agent("why does app.py crash"))
+        for q in ("do you see this repo?", "can you access the other folders on my computer?", "what's on my desktop", "how big is ~/Movies"):
+            self.assertTrue(a.wants_agent(q), q)
+        for q in ("what movies should I see", "how much is a coffee", "which phone should I buy"):
+            self.assertFalse(a.wants_agent(q), q)
         self.assertFalse(a.wants_agent("hey, how are you?") or a.wants_agent("write me a poem"))
 
     def test_tables_line_up_and_history_is_cut_in_blocks(self) -> None:
@@ -597,11 +751,31 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertTrue(hub._runs_trainer(cmd), cmd)
 
     def test_nalu_obl_starts_and_quits(self) -> None:
-        """The launcher itself: it must parse, keep main(), answer --help and leave a chat cleanly."""
-        obl = str(Path(nalu_cli.__file__).with_name("nalu-obl"))
-        shown = subprocess.run([sys.executable, "-B", obl, "--help"], capture_output=True, text=True, timeout=60)
+        """The launcher itself: it must parse, keep main(), answer --help and support /game."""
+        obl_path = Path(nalu_cli.__file__).with_name("nalu-obl")
+        shown = subprocess.run([sys.executable, "-B", str(obl_path), "--help"], capture_output=True, text=True, timeout=60)
         self.assertEqual(shown.returncode, 0, shown.stderr)
         self.assertIn("--council", shown.stdout)
+        src = obl_path.read_text(encoding="utf-8")
+        self.assertIn("import nalu_game as game_mod", src)
+        self.assertIn('"/game"', src)
+        self.assertIn('"/dino"', src)
+
+    def test_nalu_start_launcher_verifies_cli_and_caches_good_copy(self) -> None:
+        """nalu_start.py must validate both launchers via --help and execute cleanly."""
+        import nalu_start
+
+        self.assertEqual(nalu_start.fault(CLI_DIR), "")
+        self.assertEqual(len(nalu_start.signature()), 64)
+        for target in ("nalu", "nalu-obl"):
+            res = subprocess.run(
+                [sys.executable, "-B", str(CLI_DIR / "nalu_start.py"), target, "--help"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("usage:", res.stdout)
 
     def test_cli_subcommands_end_to_end(self) -> None:
         py = sys.executable
