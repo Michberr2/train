@@ -370,13 +370,40 @@ _INDENT_LIKE_THIS = (
 )
 
 
+def from_depths(flat: str, reply: str) -> str | None:
+    """A flat Python file set out by the depth the model gave each line (`2|return x`). Only how lines stand to one
+    another under one margin line is taken from the numbers; that a nested line is nested is known from the flat text
+    itself, so a model that counts a function's body as 0 is still read right. None unless every line of code is there,
+    unchanged and in order, and the result compiles."""
+    body = fenced(reply) or reply
+    got = [(int(m.group(1)), m.group(2).strip()) for m in (re.match(r"\s*(\d+)\|(.*)$", ln) for ln in body.splitlines()) if m and m.group(2).strip()]
+    lines = flat.splitlines()
+    code = [ln for ln in lines if ln.strip()]
+    if [c for _, c in got] != [ln.strip() for ln in code]:
+        return None
+    depths: list[int] = []
+    k = 0
+    while k < len(code):
+        j = k + 1
+        while j < len(code) and code[j].startswith(" "):
+            j += 1
+        nested = [got[x][0] for x in range(k + 1, j)]
+        base = min(nested) if nested else 0
+        depths += [0] + [d - base + 1 for d in nested]
+        k = j
+    each = iter(depths)
+    mended = "\n".join("    " * next(each) + ln.strip() if ln.strip() else "" for ln in lines) + ("\n" if flat.endswith("\n") else "")
+    return mended if _compiles(mended) else None
+
+
 def written_flat(text: str) -> bool:
     """A Python file the small model wrote flat inside a JSON string: lines at the margin and every nested line with
     one space, whatever its depth, so it does not compile (seen 2026-12-29). Where each line belongs cannot be told from
     such text (a guess put a `return` inside its loop), so the file is asked for again as plain text."""
     lead = lambda ln: len(ln) - len(ln.lstrip(" "))  # noqa: E731
     inner = [ln for ln in text.splitlines() if ln.strip() and lead(ln)]
-    return bool(inner) and all(lead(ln) == 1 for ln in inner) and not _compiles(text)
+    flat = sum(lead(ln) == 1 for ln in inner)  # a few lines may differ: the inside of a long string, a wrapped call
+    return len(inner) >= 2 and flat >= 0.9 * len(inner) and not _compiles(text)
 
 
 def keep_indent(text: str, old: str, new: str) -> str:
@@ -1008,7 +1035,31 @@ class Agent:
 
         with live:
             res = self._think(srv["url"], [*msgs, {"role": "assistant", "content": json.dumps(act, ensure_ascii=False)}, {"role": "user", "content": ask}], role=srv["role"], max_tokens=FILE_TOKENS, temperature=0.2, on_chunk=on_chunk)
-        return fenced(str(res.get("reply") or got))
+        text = fenced(str(res.get("reply") or got))
+        if text and str(act.get("path", "")).endswith(".py") and written_flat(text):
+            self._sub("That came without its indentation, so the nesting is worked out line by line.", "warn")
+            text = self._reindent(srv, text) or text
+        return text
+
+    def _reindent(self, srv: dict[str, Any], flat: str) -> str | None:
+        """A flat Python file with its blocks back, or None. Flat text in front of the model keeps it writing flat
+        (asked to indent the same file again it copied the one space, 3 of 3), so it is asked for something flat text
+        cannot spoil: the depth of each line as a number. Taken only if every line is still there and the file compiles."""
+        ask = (
+            "This Python file lost its indentation: every nested line has one space, so the nesting must be worked out from the meaning.\n"
+            "Write every line again as DEPTH|CODE, where DEPTH is how many blocks the line is inside: 0 at top level, 1 directly inside a def or class, "
+            "2 inside a for/if/while/with/try within that, and so on. A line that comes after a loop or an if has ended goes back to the smaller depth. "
+            "Keep every line, in order, unchanged after the bar. Empty lines stay empty.\n"
+            "Example:\n0|def f(items):\n1|total = 0\n1|for x in items:\n2|if x:\n3|total += x\n1|return total\n\n"
+            f"The file:\n```\n{flat}```\nOnly the DEPTH|CODE lines, inside one ``` fence."
+        )
+        for heat in (0.2, 0.5, 0.8):
+            with ui.LiveReply("Working out the nesting"):
+                res = self._think(srv["url"], [{"role": "user", "content": ask}], role=srv["role"], max_tokens=FILE_TOKENS, temperature=heat)
+            mended = from_depths(flat, str(res.get("reply") or ""))
+            if mended:
+                return mended
+        return None
 
     def do_delete(self, a: dict[str, Any]) -> str:
         """To the Trash, never gone for good, and always after a yes."""
@@ -1375,7 +1426,17 @@ class Agent:
                 result = getattr(self, f"do_{name}")(act)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 result = f"That failed: {exc}"
-            if name == "edit" and result.startswith("Saved, but it has a syntax error"):
+            if name == "write" and not result.startswith(("Not changed", "The user said no", "Plan mode")):
+                # Rewriting a file again and again without running anything is the small model guessing (seen: 23 rewrites, no run).
+                count = self.__dict__.setdefault("_rewrites", {})
+                count[str(act.get("path"))] = count.get(str(act.get("path")), 0) + 1
+                if count[str(act.get("path"))] >= 2:
+                    result += (f"\nYou have now written {act.get('path')} {count[str(act.get('path'))]} times without running anything in between. "
+                               "Do not write it again yet: run its tests, or one short command that calls it, and read what comes out. Change only what that shows to be wrong.")
+            elif name == "run":
+                self.__dict__["_rewrites"] = {}
+            # A whole file is mended this way only when its indentation is what broke (the flat writing described above).
+            if (name == "edit" or (name == "write" and "indent" in result.lower())) and result.startswith("Saved, but it has a syntax error"):
                 result = self._repair(srv, msgs, act, result)
             if name in _UNTRUSTED_TOOLS:
                 self._outside = (self._outside + "\n" + result)[-200_000:]
