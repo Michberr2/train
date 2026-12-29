@@ -362,46 +362,21 @@ def mend_python(text: str, old: str, new: str) -> str:
     return mended if _compiles(text.replace(old, mended, 1)) else new
 
 
-def unflatten_python(text: str) -> str:
-    """A whole Python file the small model wrote flat: top-level lines at the margin and every nested line with one
-    space, whatever its depth (seen 2026-12-29: `class Circle:` / ` def __init__(self, radius):` / ` self.radius = radius`).
-    The blocks are set out again from the colons, the returns and where the margin lines are. Used only when the text
-    as written does not compile, every indented line has exactly one space, and the result compiles."""
-    lines = text.splitlines()
+# After a long task the small model writes every nested line with one space, even as plain text (measured 2026-12-29:
+# 2 of 2 flat with "Indent with 4 spaces", 0 of 1 flat when shown this example). Words alone do not move it; a shape does.
+_INDENT_LIKE_THIS = (
+    "Indent each block with 4 spaces more than the line that opens it, exactly in this shape:\n"
+    "```\ndef f(items):\n    total = 0\n    for x in items:\n        if x:\n            total += x\n    return total\n```"
+)
+
+
+def written_flat(text: str) -> bool:
+    """A Python file the small model wrote flat inside a JSON string: lines at the margin and every nested line with
+    one space, whatever its depth, so it does not compile (seen 2026-12-29). Where each line belongs cannot be told from
+    such text (a guess put a `return` inside its loop), so the file is asked for again as plain text."""
     lead = lambda ln: len(ln) - len(ln.lstrip(" "))  # noqa: E731
-    inner = [ln for ln in lines if ln.strip() and lead(ln)]
-    if not inner or "\t" in text or any(lead(ln) != 1 for ln in inner) or _compiles(text):
-        return text
-    if any(ln.count('"""') % 2 or ln.count("'''") % 2 for ln in lines):  # a long string's lines are not code
-        return text
-    out, level, in_class, open_brackets = [], 0, False, 0
-    for ln in lines:
-        bare = ln.strip()
-        if not bare:
-            out.append("")
-            continue
-        if open_brackets > 0:  # inside ( [ {: any indentation will do
-            out.append("    " * (level + 1) + bare)
-        else:
-            if lead(ln) == 0:
-                level = 0
-                in_class = bare.startswith("class ") or (in_class and bare.startswith("@"))
-            else:
-                if re.match(r"(async\s+def|def)\b|@", bare) and in_class:
-                    level = 1
-                elif re.match(r"(elif\b|else\s*:|except\b|finally\s*:)", bare):
-                    level -= 1
-                level = max(level, 1)
-            out.append("    " * level + bare)
-            code = bare.split("#", 1)[0].rstrip()
-            if code.endswith(":"):
-                level += 1
-            elif re.match(r"(return|raise|pass|break|continue)\b", bare) and level > 0:
-                level -= 1
-        code = re.sub(r"(\"[^\"\n]*\"|'[^'\n]*')", "", bare.split("#", 1)[0])
-        open_brackets = max(0, open_brackets + sum(code.count(c) for c in "([{") - sum(code.count(c) for c in ")]}"))
-    mended = "\n".join(out) + ("\n" if text.endswith("\n") else "")
-    return mended if _compiles(mended) else text
+    inner = [ln for ln in text.splitlines() if ln.strip() and lead(ln)]
+    return bool(inner) and all(lead(ln) == 1 for ln in inner) and not _compiles(text)
 
 
 def keep_indent(text: str, old: str, new: str) -> str:
@@ -971,6 +946,7 @@ class Agent:
         if self._short(p) not in self.changed:
             self.changed.append(self._short(p))
         self.unproven = True
+        self.__dict__["_saves"] = self.__dict__.get("_saves", 0) + 1  # a check run again after a save is not a repeated step
         check = code_eng.check_syntax_files(p)
         if not check.get("ok"):
             self.syntax = _clip(str((check.get("errors") or [{}])[0].get("error")), 500)
@@ -990,8 +966,7 @@ class Agent:
             return why
         if "content" not in a:
             return "No text came for the file, so it was not written. Use write again."
-        content = unflatten_python(a["content"]) if p.suffix == ".py" and isinstance(a["content"], str) else a["content"]
-        return self._change(p, "Rewrite" if p.exists() else "Create", full_content=content)
+        return self._change(p, "Rewrite" if p.exists() else "Create", full_content=a["content"])
 
     def _repair(self, srv: dict[str, Any], msgs: list[dict[str, str]], act: dict[str, Any], result: str) -> str:
         """An edit left a syntax error (most often lost indentation, which more edits rarely mend). The model is shown
@@ -1006,11 +981,9 @@ class Agent:
         ask = (
             f"{act['path']} has a syntax error after that edit: {self.syntax}\nIt now reads:\n```\n{now}\n```\n"
             f"Give the whole corrected text of {act['path']} inside one ``` fence. Keep everything that was right, fix only what is broken "
-            "(most often the indentation). Only the fence: no JSON and no words before or after it. Indent with 4 spaces."
+            "(most often the indentation). Only the fence: no JSON and no words before or after it. " + _INDENT_LIKE_THIS
         )
         fixed = self._file_text(srv, msgs, act, ask=ask)
-        if fixed and p is not None and p.suffix == ".py":
-            fixed = unflatten_python(fixed)
         if not fixed or fixed.strip() == now.strip():
             return result
         return f"{result}\nSo the whole file was written again to mend it. {self._change(p, 'Repair', full_content=fixed)}"
@@ -1023,7 +996,7 @@ class Agent:
         """
         ask = ask or (
             f"Now give the whole text of {act['path']}, from its first line to its last, inside one ``` fence. "
-            "Only the fence: no JSON and no words before or after it. Indent with 4 spaces where the language needs it."
+            "Only the fence: no JSON and no words before or after it. " + _INDENT_LIKE_THIS
         )
         live = ui.LiveReply(f"Writing {act['path']}")
         got = ""
@@ -1365,6 +1338,8 @@ class Agent:
             except (ValueError, KeyError, TypeError):
                 msgs += [{"role": "assistant", "content": '{"tool":"cut off"}'}, {"role": "user", "content": "That was cut off. Do it in smaller pieces."}]
                 continue
+            if name == "write" and str(act.get("path", "")).endswith(".py") and isinstance(act.get("content"), str) and written_flat(act["content"]):
+                act = {k: v for k, v in act.items() if k != "content"}  # flat inside JSON: asked for again as plain text, below
             if name == "write" and "content" not in act:
                 text = self._file_text(srv, msgs, act)
                 if text is None:
@@ -1387,7 +1362,7 @@ class Agent:
                     answer += "\n\nCheck by Nalu: that is not what ran. The only actions taken were: " + (", ".join(ran) or "none") + "."
                     state = "broken"
                 break
-            key = json.dumps(act, sort_keys=True) + str(len(self.changed))
+            key = json.dumps(act, sort_keys=True) + str(len(self.changed)) + "/" + str(self.__dict__.get("_saves", 0))
             seen[key] = seen.get(key, 0) + 1
             if seen[key] > 3:
                 answer = "I kept repeating the same step, so I stopped."
