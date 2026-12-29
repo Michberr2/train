@@ -1882,6 +1882,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_queue.add_argument("op", nargs="?", default="list", choices=("list", "add"))
     s_queue.add_argument("task", nargs="*", help="The job, in words")
     s_queue.add_argument("--folder", default="", help="Where to work (default: your home folder)")
+    s_queue.add_argument("--json", action="store_true", help="As JSON, for other programs")
     s_queue.add_argument("--may-change", action="store_true", help="This job may change files and run commands in its folder without asking")
     s_night = sub.add_parser("night", help="Work through the waiting jobs one after another and write a report for each")
     s_night.add_argument("--watch", action="store_true", help="Keep going: wait for new jobs until stopped")
@@ -2302,6 +2303,9 @@ def main(argv: list[str] | None = None) -> int:
             print(night.add(" ".join(args.task), args.folder, args.may_change))
             return 0
         rows = night.show()
+        if args.json:
+            print(json.dumps({"jobs": [{"state": state, "text": text} for state, text in rows], "file": str(night.QUEUE), "reports": str(night.REPORTS)}))
+            return 0
         print("")
         for state, text in rows:
             print(ui.entry(state, text, dot="good" if state == "done" else "warn" if state == "not done" else "muted"))
