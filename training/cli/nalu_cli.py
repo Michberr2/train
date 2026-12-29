@@ -1873,6 +1873,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("git", help="Show git status & diff summary")
     sub.add_parser("doctor", help="Check every part Nalu needs on this computer")
+    s_talks = sub.add_parser("talks", help="Your earlier talks, newest first (those held in this folder before the others)")
+    s_talks.add_argument("--json", action="store_true", help="As JSON, for other programs")
     s_tools = sub.add_parser("tools", help="GitHub and the other coding tools on this computer, and which are signed in")
     s_tools.add_argument("--json", action="store_true", help="As JSON, for other programs")
     s_tools.add_argument("--remembered", action="store_true", help="What was found last time, without looking again")
@@ -1928,7 +1930,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 _KNOWN_SUBCOMMANDS = frozenset(
     {
-        "doctor", "tools", "connect", "queue", "night", "logo", "game", "hunt", "dino", "ask", "agent", "code", "edit", "undo", "verify", "review", "sec-audit", "security-review", "permissions",
+        "doctor", "talks", "tools", "connect", "queue", "night", "logo", "game", "hunt", "dino", "ask", "agent", "code", "edit", "undo", "verify", "review", "sec-audit", "security-review", "permissions",
         "decepticon", "design", "marketing", "voice", "image", "video", "3d", "office", "web",
         "screen", "vault", "style", "read", "grep", "git", "status", "timeline",
         "pipeline", "bench", "mesh", "models", "sms", "call", "phone",
@@ -2279,6 +2281,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res["ok"] else 1
     if args.cmd == "doctor":
         return cmd_doctor()
+    if args.cmd == "talks":
+        if not args.json:
+            return cmd_sessions()
+        print(json.dumps([{"id": str(t.get("id") or ""), "title": str(t.get("title") or "")[:120], "folder": str(t.get("folder") or ""), "turns": int(t.get("turns") or 0), "at": float(t.get("at") or 0)} for t in session.list_sessions(Path.cwd(), limit=20)]))
+        return 0
     if args.cmd == "tools":
         if args.json:
             import nalu_tools as tools
