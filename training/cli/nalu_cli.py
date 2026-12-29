@@ -1876,6 +1876,13 @@ def build_parser() -> argparse.ArgumentParser:
     s_tools = sub.add_parser("tools", help="GitHub and the other coding tools on this computer, and which are signed in")
     s_tools.add_argument("--json", action="store_true", help="As JSON, for other programs")
     s_tools.add_argument("--remembered", action="store_true", help="What was found last time, without looking again")
+    s_queue = sub.add_parser("queue", help="Jobs for Nalu to work through while you are away (nalu queue add \"...\")")
+    s_queue.add_argument("op", nargs="?", default="list", choices=("list", "add"))
+    s_queue.add_argument("task", nargs="*", help="The job, in words")
+    s_queue.add_argument("--folder", default="", help="Where to work (default: your home folder)")
+    s_queue.add_argument("--may-change", action="store_true", help="This job may change files and run commands in its folder without asking")
+    s_night = sub.add_parser("night", help="Work through the waiting jobs one after another and write a report for each")
+    s_night.add_argument("--watch", action="store_true", help="Keep going: wait for new jobs until stopped")
     s_connect = sub.add_parser("connect", help="Sign in to a coding tool with its own sign-in (for example: nalu connect github)")
     s_connect.add_argument("tool", nargs="?", default="")
     sub.add_parser("status", help="Live GPU training, daemon, disk, and all 5 modality checkpoints")
@@ -1921,7 +1928,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 _KNOWN_SUBCOMMANDS = frozenset(
     {
-        "doctor", "tools", "connect", "logo", "game", "hunt", "dino", "ask", "agent", "code", "edit", "undo", "verify", "review", "sec-audit", "security-review", "permissions",
+        "doctor", "tools", "connect", "queue", "night", "logo", "game", "hunt", "dino", "ask", "agent", "code", "edit", "undo", "verify", "review", "sec-audit", "security-review", "permissions",
         "decepticon", "design", "marketing", "voice", "image", "video", "3d", "office", "web",
         "screen", "vault", "style", "read", "grep", "git", "status", "timeline",
         "pipeline", "bench", "mesh", "models", "sms", "call", "phone",
@@ -2249,6 +2256,22 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_tools(not args.remembered)
     if args.cmd == "connect":
         return cmd_connect(args.tool)
+    if args.cmd == "queue":
+        import nalu_night as night
+
+        if args.op == "add":
+            print(night.add(" ".join(args.task), args.folder, args.may_change))
+            return 0
+        rows = night.show()
+        print("")
+        for state, text in rows:
+            print(ui.entry(state, text, dot="good" if state == "done" else "warn" if state == "not done" else "muted"))
+        print(dim(("\n" if rows else "") + f"  The list is the file {night.QUEUE}. `nalu night` works through what is waiting.\n"))
+        return 0
+    if args.cmd == "night":
+        import nalu_night as night
+
+        return night.night(night.cli_command(), watch=args.watch)
     if args.cmd == "status":
         return cmd_status()
     if args.cmd == "timeline":
