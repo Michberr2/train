@@ -596,7 +596,23 @@ def cmd_edit(
     return 0
 
 
-def cmd_undo(*, force: bool = False) -> int:
+def _last_edit_path() -> str:
+    """The file of the newest edit in the history, or ""."""
+    try:
+        lines = [ln for ln in (code_eng.BACKUP_DIR / "history.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+        return str(json.loads(lines[-1])["path"])
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return ""
+
+
+def cmd_undo(*, force: bool = False, only: str = "") -> int:
+    # With a file named, the newest edit is taken back only if it is that file's: a program that asks on
+    # someone's behalf (the desktop's "Take back") must never undo another talk's edit by accident.
+    if only:
+        last = _last_edit_path()
+        if not last or Path(last).resolve() != Path(only).expanduser().resolve():
+            print(red(f"The newest edit is not to {Path(only).name}, so nothing was taken back."))
+            return 1
     res = code_eng.undo_last_edit(force=force)
     if not res["ok"]:
         print(red(res["error"]))
@@ -1752,6 +1768,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_edit.add_argument("-y", "--yes", action="store_true")
 
     s_undo = sub.add_parser("undo", help="Rollback the most recent transactional `nalu edit` or `nalu code --save`")
+    s_undo.add_argument("--path", dest="only", default="", help="Take back the newest edit only if it is to this file")
     s_undo.add_argument("--force", action="store_true", help="Force undo even if file was modified after Nalu edited it")
 
     s_srev = sub.add_parser("security-review", help="Review the uncommitted changes of this repo for real security weaknesses")
@@ -2193,7 +2210,7 @@ def main(argv: list[str] | None = None) -> int:
             auto_yes=args.yes,
         )
     if args.cmd == "undo":
-        return cmd_undo(force=args.force)
+        return cmd_undo(force=args.force, only=args.only)
     if args.cmd == "verify":
         return cmd_verify(args.target, test_cmd=args.test_cmd, fail_on_sec=args.fail_on_sec, as_json=args.json, auto_yes=args.yes)
     if args.cmd == "review":
