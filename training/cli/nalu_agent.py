@@ -412,6 +412,17 @@ def _locate_with_gaps(have: list[str], want: list[str], keys: list[str], old: st
     return block, "\n".join(out) + ("\n" if block.endswith("\n") else "")
 
 
+def _tools_note(task: str) -> str:
+    """The coding tools on this computer that the task is about (GitHub, git, npm, ...), from what was found before."""
+    try:
+        import nalu_tools
+
+        note = nalu_tools.note_for(task)
+        return f"{note}\n" if note else ""
+    except Exception:
+        return ""
+
+
 class Agent:
     def __init__(
         self,
@@ -1135,7 +1146,7 @@ class Agent:
         for path in attached:
             self._say("Attach", self._short(Path(path)))
         rules = session.project_notes(self.root)
-        start = f"The current folder is {self.root} (paths start here) and the home folder is {Path.home()}. In the current folder: {ws.summarize_directory(self.root, 40)}\n" + (f"{rules}\n" if rules else "") + (f"Earlier talk:\n{earlier}" if earlier else "") + (f"{notes}\n" if notes else "") + ("Plan mode: only look. Change nothing; in answer, list the exact changes and commands you would make.\n" if self.mode == "plan" else "") + f"Task: {task_text}"
+        start = f"The current folder is {self.root} (paths start here) and the home folder is {Path.home()}. In the current folder: {ws.summarize_directory(self.root, 40)}\n" + (f"{rules}\n" if rules else "") + (f"Earlier talk:\n{earlier}" if earlier else "") + (f"{notes}\n" if notes else "") + ("Plan mode: only look. Change nothing; in answer, list the exact changes and commands you would make.\n" if self.mode == "plan" else "") + _tools_note(task_text) + f"Task: {task_text}"
         start += self._at_hand(task, {str(Path(a)) for a in attached})
         if re.search(r"\b(whole|entire|full|all of my|everything on)\b.{0,30}\b(computer|mac|macbook|laptop|disk|drive)\b|what(?:'s| is) on my (?:computer|mac|macbook|laptop)", task, re.I):
             # Asked about the whole computer: it is looked over once, here, and not folder by folder for twenty steps.

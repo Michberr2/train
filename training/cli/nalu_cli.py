@@ -1051,6 +1051,8 @@ _HELP: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("/context", "Folder, mode, notes, your commands and how full the talk is"),
         ("/doctor", "Check every part Nalu needs on this computer"),
         ("/mcp", "Your outside tools (MCP servers) and what each can do"),
+        ("/tools", "GitHub and the other coding tools on this computer, and which are signed in"),
+        ("/connect <tool>", "Sign in to one of them (for example: /connect github)"),
         ("/commands", "Your own commands: .nalu/commands/<name>.md runs as /<name>"),
         ("/logo  /clear  /quit", "Show the logo, start fresh, leave"),
     )),
@@ -1165,6 +1167,36 @@ def _auto_compact() -> None:
         if _SESSION is not None:
             _SESSION.note_summary(summary)
         print(dim("  The talk was getting long, so Nalu shortened the early part and kept what matters. /compact shows how.\n"))
+
+
+def cmd_tools(fresh: bool = True) -> int:
+    """GitHub, git, npm, docker and the rest: what is here and signed in. Nalu uses them as they are, with no account of its own."""
+    import nalu_tools as tools
+
+    print("")
+    for name, state, detail in tools.lines(fresh):
+        print(ui.entry(name, detail, dot="good" if state == "ready" else "warn" if state == "sign in" else "muted"))
+    print(dim("\n  Nalu uses these through its run tool, and remembers them between chats. Sign in to one with /connect <tool>.\n"))
+    return 0
+
+
+def cmd_connect(name: str) -> int:
+    """Signs the person in to a tool with that tool's own sign-in, in this terminal. Nalu never sees the password or the token."""
+    import nalu_tools as tools
+
+    command = tools.login_command(name)
+    if not name.strip():
+        return cmd_tools()
+    if not command:
+        print(dim(f"\n  I know no sign-in for '{name}'. /tools lists what I can use.\n"))
+        return 1
+    print(dim(f"\n  Running {command} (its own sign-in; I do not see what you type).\n"))
+    try:
+        subprocess.run(shlex.split(command))
+    except OSError as err:
+        print(dim(f"  It could not start: {err}"))
+        return 1
+    return cmd_tools()
 
 
 def cmd_mcp() -> int:
@@ -1461,6 +1493,12 @@ def run_repl(resume: str | None = None) -> int:
                     continue
                 if op == "/mcp":
                     cmd_mcp()
+                    continue
+                if op == "/tools":
+                    cmd_tools()
+                    continue
+                if op == "/connect":
+                    cmd_connect(arg_str)
                     continue
                 if op == "/commands":
                     custom = session.custom_commands(Path.cwd())
@@ -1835,6 +1873,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("git", help="Show git status & diff summary")
     sub.add_parser("doctor", help="Check every part Nalu needs on this computer")
+    s_tools = sub.add_parser("tools", help="GitHub and the other coding tools on this computer, and which are signed in")
+    s_tools.add_argument("--json", action="store_true", help="As JSON, for other programs")
+    s_tools.add_argument("--remembered", action="store_true", help="What was found last time, without looking again")
+    s_connect = sub.add_parser("connect", help="Sign in to a coding tool with its own sign-in (for example: nalu connect github)")
+    s_connect.add_argument("tool", nargs="?", default="")
     sub.add_parser("status", help="Live GPU training, daemon, disk, and all 5 modality checkpoints")
     sub.add_parser("timeline", help="Show the full 7-stage automated sequential master timeline")
 
@@ -1878,7 +1921,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 _KNOWN_SUBCOMMANDS = frozenset(
     {
-        "doctor", "logo", "game", "hunt", "dino", "ask", "agent", "code", "edit", "undo", "verify", "review", "sec-audit", "security-review", "permissions",
+        "doctor", "tools", "connect", "logo", "game", "hunt", "dino", "ask", "agent", "code", "edit", "undo", "verify", "review", "sec-audit", "security-review", "permissions",
         "decepticon", "design", "marketing", "voice", "image", "video", "3d", "office", "web",
         "screen", "vault", "style", "read", "grep", "git", "status", "timeline",
         "pipeline", "bench", "mesh", "models", "sms", "call", "phone",
@@ -2197,6 +2240,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res["ok"] else 1
     if args.cmd == "doctor":
         return cmd_doctor()
+    if args.cmd == "tools":
+        if args.json:
+            import nalu_tools as tools
+
+            print(json.dumps([{"name": n, "state": st, "detail": d, "login": tools.login_command(n)} for n, st, d in tools.lines(not args.remembered)]))
+            return 0
+        return cmd_tools(not args.remembered)
+    if args.cmd == "connect":
+        return cmd_connect(args.tool)
     if args.cmd == "status":
         return cmd_status()
     if args.cmd == "timeline":
