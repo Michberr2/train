@@ -310,8 +310,16 @@ class TestSharedServer(unittest.TestCase):
         other.kill()
         other.wait()
         (users / str(os.getpid())).write_text("")
-        backend._let_go(port)
-        self.assertEqual(stopped, [port])  # the last one out turns it off
+        started: list[list[str]] = []
+        with mock.patch.dict(os.environ, {"NALU_AGENT_KEEP_SECONDS": "600"}), mock.patch.object(backend.subprocess, "Popen", lambda cmd, **kw: started.append(cmd)):
+            backend._let_go(port)
+        self.assertEqual(stopped, [])  # asked to stay warm: it is left running
+        self.assertEqual((len(started), started[0][-2:]), (1, [str(port), "600.0"]))  # and a helper will stop it after the wait
+        self.assertTrue((backend.RUNS / f"nalu-warm-{port}.released").is_file())
+        (users / str(os.getpid())).write_text("")
+        with mock.patch.dict(os.environ, {"NALU_AGENT_KEEP_SECONDS": "0"}):
+            backend._let_go(port)
+        self.assertEqual(stopped, [port])  # without that wish the last one out turns it off
 
     def test_a_server_in_the_middle_of_a_reply_is_left_alone(self) -> None:
         import nalu_fast_backend as backend
@@ -670,3 +678,19 @@ class NamesCodeHere(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OtherAppsData(unittest.TestCase):
+    def test_other_apps_private_data_is_left_alone_unless_named(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            import nalu_agent as agent
+            a = agent.Agent(Path(tmp), yes=True, ask=lambda q: "y", think=lambda *x, **k: {}, connect=lambda: {"url": "http://127.0.0.1:9", "role": "micro"}, backup_dir=Path(tmp) / "bk")
+            inside = str(Path.home() / "Library/Containers/com.apple.Safari/Data")
+            a._said = "tell me what is on my full computer"
+            got, why = a._path(inside)
+            self.assertIsNone(got)
+            self.assertIn("private data", why)
+            self.assertEqual(agent.Agent._others_data(Path.home().resolve() / "Library/Preferences/x.plist"), "")
+            self.assertEqual(agent.Agent._others_data(Path.home().resolve() / "Documents/Containers"), "")
+            a._said = "how big is ~/Library/Containers?"
+            self.assertNotIn("private data", a._path(inside)[1])

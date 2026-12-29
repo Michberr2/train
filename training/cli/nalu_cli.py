@@ -53,6 +53,7 @@ for _p in (str(CLI_DIR), str(TRAINING / "assist" / "tools"), str(TRAINING / "ass
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+os.environ.setdefault("NALU_AGENT_KEEP_SECONDS", "600")  # the agent model stays warm ten minutes after a command, so the next one starts at once
 import nalu_agent as agent  # noqa: E402
 import nalu_agent_tools as tools  # noqa: E402
 import nalu_code_engine as code_eng  # noqa: E402

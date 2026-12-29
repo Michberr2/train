@@ -76,11 +76,21 @@ def probe_warm_server(port: int = DEFAULT_WARM_PORT, timeout: float = 0.45) -> d
     return {"url": base, "role": active_alias, "port": port}
 
 
-def _command(pid: int) -> str:
+_COMMANDS: dict[int, tuple[float, str]] = {}
+
+
+def _command(pid: int, fresh: bool = False) -> str:
+    """The command line of a process. `ps` takes a fifth of a second here and this is asked on every reply, so an
+    answer is kept for a few seconds; whoever is about to signal the process asks afresh."""
+    kept = _COMMANDS.get(pid)
+    if kept and not fresh and time.monotonic() - kept[0] < 15:
+        return kept[1]
     try:
-        return subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout
+        cmd = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
-        return ""
+        cmd = ""
+    _COMMANDS[pid] = (time.monotonic(), cmd)
+    return cmd
 
 
 def _pid_file(port: int) -> Path:
@@ -130,7 +140,7 @@ def _stop_managed_pid(port: int = DEFAULT_WARM_PORT) -> None:
         pid = int(raw.splitlines()[0]) if raw else 0
     except Exception:
         pid = 0
-    if pid > 1 and "llama-server" in _command(pid):  # after a restart the number can belong to something else
+    if pid > 1 and "llama-server" in _command(pid, fresh=True):  # after a restart the number can belong to something else
         try:
             os.kill(pid, signal.SIGTERM)
             deadline = time.monotonic() + 4.0
@@ -205,7 +215,46 @@ def _let_go(port: int) -> None:
         pass
     if _other_users(port) or _answering(port):
         return
+    keep = _keep_seconds()
+    if keep <= 0:
+        _stop_managed_pid(port)
+        return
+    # Kept warm for the next command: starting the model again costs seconds and its memory of the prompt. A small
+    # detached helper stops it once nobody has used it for `keep` seconds. Only the program that asks for this
+    # (NALU_AGENT_KEEP_SECONDS) gets it; without the setting the server stops at exit as before.
+    try:
+        stamp = RUNS / f"nalu-warm-{port}.released"
+        stamp.write_text(str(time.time()), encoding="utf-8")
+        subprocess.Popen([sys.executable, "-B", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import nalu_fast_backend as b; b._reap(int(sys.argv[2]), float(sys.argv[3]))", str(Path(__file__).resolve().parent), str(port), str(keep)],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, env={**os.environ, "NALU_AGENT_KEEP_SECONDS": "0"})
+    except OSError:
+        _stop_managed_pid(port)
+
+
+def _keep_seconds() -> float:
+    try:
+        return max(0.0, min(3600.0, float(os.environ.get("NALU_AGENT_KEEP_SECONDS", "0") or 0)))
+    except ValueError:
+        return 0.0
+
+
+def _reap(port: int, keep: float) -> None:
+    """Runs detached after a command ends: stops the kept server when nothing has used or released it since."""
+    stamp = RUNS / f"nalu-warm-{port}.released"
+    try:
+        mine = stamp.read_text(encoding="utf-8")
+    except OSError:
+        return
+    time.sleep(keep)
+    try:
+        if stamp.read_text(encoding="utf-8") != mine:  # a later command released it again: its own helper decides
+            return
+    except OSError:
+        return
+    if _other_users(port) or _answering(port):
+        return
     _stop_managed_pid(port)
+    stamp.unlink(missing_ok=True)
 
 
 def stop_warm_server() -> bool:
