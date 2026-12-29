@@ -1994,23 +1994,55 @@ def _stream_mode(prompt: str, *, acts: bool, auto_yes: bool) -> int:
 
     asked = 0
 
+    # What comes in while the job runs: answers to questions, and words the person adds while Nalu works
+    # ({"type": "say", "text": ...}), which the agent takes in at its next step.
+    import queue as _queue
+    import threading as _threading
+
+    answers: "_queue.Queue[dict[str, Any] | None]" = _queue.Queue()
+    added: list[str] = []
+
+    def _listen() -> None:
+        try:
+            for line in sys.stdin:
+                try:
+                    got = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(got, dict):
+                    continue
+                if got.get("type") == "say":
+                    words = str(got.get("text") or "").strip()[:4000]
+                    if words:
+                        with lock:
+                            added.append(words)
+                else:
+                    answers.put(got)
+        except (OSError, ValueError):
+            pass
+        answers.put(None)
+
+    _threading.Thread(target=_listen, daemon=True).start()
+
     def ask(question: str, choices: str = "") -> str:
         nonlocal asked
         asked += 1
         send({"type": "ask", "id": asked, "question": question})
         while True:
-            try:
-                line = sys.stdin.readline()
-            except (OSError, ValueError):
+            said = answers.get()
+            if said is None:
+                answers.put(None)  # the input has ended: every later question is a no as well
                 return "n"
-            if not line:
-                return "n"
-            try:
-                said = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(said, dict) and said.get("id") == asked:
+            if said.get("id") == asked:
                 return str(said.get("answer") or "n").strip().lower()[:1] or "n"
+
+    def heard() -> list[str]:
+        with lock:
+            got = added[:]
+            added.clear()
+        return got
+
+    ask.heard = heard  # type: ignore[attr-defined]
 
     t0 = time.monotonic()
     out: dict[str, Any] = {"type": "result", "session": _SESSION.id if _SESSION else "", "folder": str(Path.cwd())}

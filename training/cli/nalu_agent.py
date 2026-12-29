@@ -1264,6 +1264,11 @@ class Agent:
                     self.emit("text", text=text[shown:])
                     shown = len(text)
 
+            # Words the person added while this was running (the desktop's window sends them) are taken in here.
+            for said in (getattr(self._ask, "heard", None) or (lambda: []))():
+                msgs.append({"role": "user", "content": f"The user adds, while you work: {said}\nTake this into account from here on. If it changes the task, do the changed task."})
+                self.emit("heard", text=said)
+                told.clear()
             with live:
                 now = schema
                 if getattr(self, "_must_act", False):
