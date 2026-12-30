@@ -1327,6 +1327,12 @@ class Agent:
                 SYSTEM + "\nThe user also set up outside tools. They are NOT files, commands or Python modules: the only way to use one is the mcp call below, "
                 "with args as a JSON object written as text. When the user names one of them, call it; never guess its answer.\n" + outside
             )
+            if os.environ.get("NALU_PAGE_AGENT") and  '"server": "page"' in outside:
+                # In the desktop's agent window the user watches the work. A site that is only fetched is never shown
+                # (seen 2026-12-29: the same task was shown once and fetched unseen twice, once from a guessed address).
+                system += ("\nThe page tool shows a web page on the user's screen. For anything on a web site (opening it, pressing a link or button, "
+                           "reading what it shows) use the mcp server page, so the user sees it happen: open, then look, then press or type by id. "
+                           "Use fetch only when the user asks for a file's raw text or says not to show the page. Never guess a page's address: press the link that leads there.")
             schema = {"anyOf": [*SCHEMA["anyOf"], {"type": "object", "properties": {"tool": {"const": "mcp"}, **{k: {"type": "string"} for k in _MCP_ARGS}}, "required": ["tool", *_MCP_ARGS], "additionalProperties": False}]}
         msgs = [{"role": "system", "content": system}, {"role": "user", "content": start}]
         seen: dict[str, int] = {}
