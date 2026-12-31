@@ -505,7 +505,8 @@ class TestAgent(unittest.TestCase):
             step = steps[min(len(heard), len(steps)) - 1]
             reply = step if isinstance(step, str) else json.dumps(step)
             for i in range(0, len(reply), 3):
-                kw["on_chunk"](reply[i : i + 3])
+                if "on_chunk" in kw:  # the ask for a file's nesting does not stream
+                    kw["on_chunk"](reply[i : i + 3])
             return {"reply": reply}
 
         def ask(q):
@@ -709,6 +710,14 @@ class TestAgent(unittest.TestCase):
         self.assertIn("Not finished", heard[2])
         self.assertNotIn("All good", out)
         self.assertIn("Still failing", out)
+
+    def test_a_sound_file_is_not_written_over_by_one_without_indentation(self) -> None:
+        flat = "def add(a, b):\n if a:\n return a\n return a + b\n"
+        steps = [{"tool": "write", "path": "calc.py", "content": flat}, "```\n" + flat + "```", "no", "no", "no", {"tool": "answer", "text": "I could not rewrite it."}]
+        res, root, heard, _, out = self._go(steps)
+        self.assertEqual((root / "calc.py").read_text(encoding="utf-8"), "def add(a, b):\n    return a - b\n")
+        self.assertTrue(any("NOT written" in h for h in heard), heard)
+        self.assertIn("working file is kept", out)
 
     def test_stops_when_stuck_and_survives_cut_off_replies(self) -> None:
         res, _, heard, _, _ = self._go(['{"tool":"wri', {"tool": "list", "path": "."}])

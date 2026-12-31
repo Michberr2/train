@@ -1041,6 +1041,18 @@ class Agent:
             text = self._reindent(srv, text) or text
         return text
 
+    def _sound_on_disk(self, raw: str) -> bool:
+        """True when the Python file a write names exists already and compiles."""
+        p = Path(raw).expanduser()
+        p = p if p.is_absolute() else self.root / p
+        try:
+            if not p.is_file():
+                return False
+            compile(p.read_text(encoding="utf-8"), str(p), "exec")
+            return True
+        except (OSError, SyntaxError, ValueError):
+            return False
+
     def _reindent(self, srv: dict[str, Any], flat: str) -> str | None:
         """A flat Python file with its blocks back, or None. Flat text in front of the model keeps it writing flat
         (asked to indent the same file again it copied the one space, 3 of 3), so it is asked for something flat text
@@ -1401,6 +1413,11 @@ class Agent:
                 text = self._file_text(srv, msgs, act)
                 if text is None:
                     msgs += [{"role": "assistant", "content": json.dumps(act, ensure_ascii=False)}, {"role": "user", "content": "Result:\nThe file's text did not come whole, so nothing was written. If the file is long, write a shorter first version and add to it with edit."}]
+                    continue
+                if str(act.get("path", "")).endswith(".py") and written_flat(text) and self._sound_on_disk(str(act["path"])):
+                    # Still flat after every try, and the file on disk is sound: a broken copy is not written over it.
+                    self._sub("It still has no indentation, so the working file is kept as it is.", "warn")
+                    msgs += [{"role": "assistant", "content": json.dumps(act, ensure_ascii=False)}, {"role": "user", "content": f"Result:\nThe new text of {act['path']} came without its indentation, so it was NOT written: the file on disk is unchanged and still sound. Do not write the whole file again. Change only the lines that need it with edit (read the file first if you need its exact text)."}]
                     continue
                 act = {**act, "content": text}
             if name == "answer":
