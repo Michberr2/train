@@ -1658,8 +1658,15 @@ class Agent:
             # Asked how to do a thing, it is explained and not done. Seen 2027-01-01: "how do I install it on my phone?"
             # ran the install script and put the app on the phone; "what port does the dashboard use?" started the server.
             self._sub("Not run: you asked how, so I explain it and do not do it.")
-            return ("Not run, nothing was done: the user asked how this is done, they did not ask you to do it. Read the script or file this command would "
-                    "run, then explain the steps in answer, with the exact command for them to run. You may add that you can do it if they say so.")
+            # It is sent to answer, not to read more: told to "read the script this would run", the small model read
+            # for twenty further steps with the command it needed already in hand (seen 2027-01-01).
+            self.__dict__["_how_refused"] = self.__dict__.get("_how_refused", 0) + 1
+            if self.__dict__["_how_refused"] > 1:
+                return ("Not run, and no command like it will be run for this request. Do not read anything more. Use answer NOW: "
+                        f"give the user the exact command to run themselves (`{cmd[:120]}` if that is the one) and one line on what it does.")
+            return ("Not run, nothing was done: the user asked how this is done, they did not ask you to do it. You have found the command, so you "
+                    f"can answer now: tell them to run `{cmd[:120]}` themselves, and say in a line what it does. Read its script first only if you "
+                    "do not yet know what it does. You may add that you can do it if they say so.")
         named = perms.from_outside(cmd, self._outside, self._said)
         if named and not why:
             why = f"{', '.join(named[:3])} was named by a file, page or command output, not by you"
