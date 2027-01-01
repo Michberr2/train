@@ -40,6 +40,16 @@ class ReadPage(unittest.TestCase):
         links = page[page.index("LINKS ON IT") :]
         self.assertLess(links.index("Mystery -> https://shop.example.com/c/mystery.html"), links.index("Shelf 0"))
 
+    def test_a_menu_is_left_out_of_the_words_but_its_links_stay_and_the_asked_one_is_first(self):
+        html = ("<html><body><aside><ul>" + "".join(f'<li><a href="/c/{n}.html"> Shelf {n} </a></li>' for n in range(30))
+                + '<li><a href="/c/mystery_3.html">\n Mystery \n</a></li></ul></aside><main-part><p>Welcome to the shop.</p></main-part></body></html>')
+        page = a.read_page(html, "https://books.example.com/", wanted="first three book titles in the Mystery category on books.example.com")
+        words, links = page.split("LINKS ON IT")
+        self.assertIn("Welcome to the shop.", words)
+        self.assertNotIn("Shelf 3", words)
+        self.assertTrue(links.split("\n")[1].startswith("- Mystery -> https://books.example.com/c/mystery_3.html"), links[:200])
+        self.assertIn("Shelf 3 ->", links)
+
     def test_a_broken_page_is_still_read(self):
         self.assertIn("half a page", a.read_page("<html><body><p>half a page<a href='/x'>go", "https://shop.example.com/"))
 
@@ -73,6 +83,40 @@ class FromTheSite(unittest.TestCase):
 
     def test_requests_that_name_no_site_are_left_alone(self):
         self.assertEqual(self.agent([])._not_from_the_site("fix the bug in cart.py", "Fixed 'total' and 'count'."), "")
+
+
+class LookedUp(unittest.TestCase):
+    RESULTS = """<div class="result"><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fen.wikipedia.org%2Fwiki%2FList_of_Super_Bowl_champions&amp;rut=abc">List of <b>Super Bowl</b> champions</a>
+<a class="result__snippet" href="//duckduckgo.com/l/?uddg=x">The <b>most recent</b> game was won by the Example Team.</a></div>
+<div class="result"><a class="result__a" href="https://duckduckgo.com/y.js?ad_domain=shop.example">Buy tickets</a><a class="result__snippet" href="#">An advertisement</a></div>
+<div class="result"><a class="result__a" href="https://example.org/winners">Winners &amp; scores</a></div>"""
+
+    def test_results_are_read_with_their_real_addresses_and_no_advertisements(self):
+        found = a.search_results(self.RESULTS)
+        self.assertEqual(found[0], ("List of Super Bowl champions", "https://en.wikipedia.org/wiki/List_of_Super_Bowl_champions", "The most recent game was won by the Example Team."))
+        self.assertEqual(found[1], ("Winners & scores", "https://example.org/winners", ""))
+        self.assertEqual(len(found), 2)
+
+    def test_questions_about_the_present_go_to_the_tools_and_plain_ones_do_not(self):
+        for q in ("Who won the most recent Super Bowl?", "What is the newest stable Python version?", "what's the weather in Paris today?", "What does the Wikipedia page on llamas say about their lifespan?"):
+            self.assertTrue(a.wants_agent(q), q)
+        for q in ("What is the capital of France?", "write me a poem about the news", "explain recursion", "hey, how are you?"):
+            self.assertFalse(a.wants_agent(q), q)
+
+    def agent(self, pages):
+        one = a.Agent.__new__(a.Agent)
+        one.__dict__["_web_read"] = list(pages)
+        return one
+
+    def test_memory_is_not_an_answer_about_the_present(self):
+        q = "Who won the most recent Super Bowl?"
+        self.assertIn("lookup", self.agent([])._not_from_the_site(q, "The Kansas City Chiefs won it in 2023."))
+        self.assertIn("lookup", self.agent([])._not_from_the_site(q, "I couldn't find it. However, based on my knowledge, the Chiefs won in 2023."))
+        self.assertEqual(self.agent([])._not_from_the_site(q, "I could not look that up just now."), "")
+        self.assertEqual(self.agent(["Searched on ... The most recent game was won by the Example Team."])._not_from_the_site(q, "The Example Team won it."), "")
+
+    def test_a_question_about_files_here_is_not_a_question_about_the_world(self):
+        self.assertEqual(self.agent([])._not_from_the_site("what is the latest commit in this repo?", "It is abc123."), "")
 
 
 class SiteNames(unittest.TestCase):
