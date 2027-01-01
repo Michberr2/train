@@ -119,6 +119,30 @@ class LookedUp(unittest.TestCase):
         self.assertEqual(self.agent([])._not_from_the_site("what is the latest commit in this repo?", "It is abc123."), "")
 
 
+class Place(unittest.TestCase):
+    def test_time_and_weather_are_set_out_in_both_kinds_of_degrees(self):
+        from datetime import datetime, timezone
+
+        spot = {"name": "Paris", "admin1": "Ile-de-France", "country": "France", "timezone": "Europe/Paris"}
+        weather = {"timezone": "Europe/Paris", "current": {"temperature_2m": 5.2, "apparent_temperature": 1.0, "weather_code": 3, "wind_speed_10m": 16.6},
+                   "daily": {"temperature_2m_max": [10.5], "temperature_2m_min": [2.0], "precipitation_probability_max": [40]}}
+        out = a.place_report(spot, weather, datetime(2027, 1, 1, 3, 0, tzinfo=timezone.utc))
+        self.assertIn("PLACE: Paris, Ile-de-France, France", out)
+        self.assertIn("LOCAL TIME NOW: 4:00 AM on Friday, January 1, 2027 (Europe/Paris)", out)
+        self.assertIn("WEATHER NOW: 5\u00b0C (41\u00b0F), feels like 1\u00b0C (34\u00b0F), overcast, wind 17 km/h (10 mph)", out)
+        self.assertIn("TODAY: high 10\u00b0C (51\u00b0F), low 2\u00b0C (36\u00b0F), chance of rain or snow 40%", out)
+
+    def test_a_reply_with_parts_missing_still_gives_the_time(self):
+        out = a.place_report({"name": "Tokyo", "country": "Japan", "timezone": "Asia/Tokyo"}, {})
+        self.assertIn("PLACE: Tokyo, Japan", out)
+        self.assertIn("(Asia/Tokyo)", out)
+        self.assertNotIn("WEATHER NOW", out)
+
+    def test_weather_and_time_questions_go_to_the_tools(self):
+        for q in ("What's the weather in Paris today?", "What time is it in Tokyo right now?", "what is the temperature in Denver?"):
+            self.assertTrue(a.wants_agent(q), q)
+
+
 class SiteNames(unittest.TestCase):
     def test_sites_are_told_from_files_and_mail(self):
         for yes in ("books.toscrape.com", "see https://example.org/a?b=1", "www.va.gov"):
