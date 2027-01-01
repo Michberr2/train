@@ -1334,6 +1334,9 @@ class Agent:
         if not r["ok"]:
             self._say("Read", a["path"], "not there", "warn")
             return f"No file at {a['path']}. In that folder: {ws.summarize_directory(p.parent, 40)}"
+        if lo > int(r["totalLines"] or 0) and lo > 1:  # asked from line 1000 of a 115-line file: "lines 1000 to 999" said nothing
+            self._say("Read", self._short(p), f"it has only {r['totalLines']} lines")
+            return f"Nothing there: {a['path']} has only {r['totalLines']} lines, and you asked from line {lo}. You have seen its end. Do not read it again: use what you read, or answer."
         body, last = "", lo - 1
         for ln in r["content"].splitlines():
             if len(body) + len(ln) > self.__dict__.get("_read_shown", READ_SHOWN) and body:

@@ -132,6 +132,9 @@ class Counted(unittest.TestCase):
                 out = bot.do_read({"tool": "read", "path": "src", "from": 1})
             self.assertIn("app.mjs", out)
             self.assertNotIn("No file at", out)
+            with contextlib.redirect_stdout(io.StringIO()):
+                past = bot.do_read({"tool": "read", "path": "src/app.mjs", "from": 1000})
+            self.assertIn("has only 1 lines", past)
 
     def test_the_model_is_told_the_day(self):
         import datetime
