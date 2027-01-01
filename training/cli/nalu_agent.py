@@ -190,6 +190,91 @@ def named_folder(prompt: str, here: Path | None = None) -> Path:
     return found[0] if len(found) == 1 else here
 
 
+WEB_SHOWN = 6000  # characters of one fetched page the model gets to see
+
+
+def read_page(html: str, url: str, wanted: str = "", size: int = WEB_SHOWN) -> str:
+    """A page as the words a person reads, in order, then its links as full addresses.
+
+    A link's hover title is used when it is longer than its shown words (shops cut long names short on screen).
+    Links whose words appear in `wanted` (the user's request) are listed first, so the one that is needed is not cut off.
+    """
+    from html.parser import HTMLParser
+    from urllib.parse import urljoin
+
+    class Reader(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.title, self.words, self.links = "", [], []
+            self.skip, self.in_title, self.link = 0, False, None
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            if tag in ("script", "style", "noscript", "svg", "template"):
+                self.skip += 1
+            elif tag == "title":
+                self.in_title = True
+            elif tag == "a":
+                got = dict(attrs)
+                self.link = {"href": got.get("href") or "", "title": (got.get("title") or "").strip(), "text": ""}
+            elif tag in ("p", "div", "li", "tr", "br", "h1", "h2", "h3", "h4", "article", "section"):
+                self.words.append("\n")
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag in ("script", "style", "noscript", "svg", "template"):
+                self.skip = max(0, self.skip - 1)
+            elif tag == "title":
+                self.in_title = False
+            elif tag == "a" and self.link is not None:
+                shown = " ".join(self.link["text"].split())
+                label = self.link["title"] if len(self.link["title"]) > len(shown) else shown
+                if label and self.link["title"] and self.link["title"] != shown:
+                    self.words.append(f" [{self.link['title']}] ")  # the full name, where the page shows a shortened one
+                href = self.link["href"]
+                if label and href and not href.startswith(("#", "javascript:", "mailto:", "tel:")):
+                    self.links.append((label, urljoin(url, href)))
+                self.link = None
+
+        def handle_data(self, data: str) -> None:
+            if self.skip:
+                return
+            if self.in_title:
+                self.title += data
+            elif data.strip():
+                self.words.append(data)
+                if self.link is not None:
+                    self.link["text"] += data
+
+    reader = Reader()
+    try:
+        reader.feed(html)
+    except Exception:  # a broken page is read as far as it goes
+        pass
+    text = re.sub(r"[ \t\r\f\v]+", " ", "".join(reader.words))
+    text = re.sub(r"\s*\n\s*", "\n", text).strip()
+    want = {w for w in re.findall(r"[a-z0-9]{4,}", wanted.lower())}
+    seen: set[str] = set()
+    links = []
+    for label, href in reader.links:
+        if href not in seen:
+            seen.add(href)
+            links.append((label, href))
+    links.sort(key=lambda item: 0 if want & set(re.findall(r"[a-z0-9]{4,}", (item[0] + " " + item[1]).lower())) else 1)
+    listed = "\n".join(f"- {label[:70]} -> {href}" for label, href in links)
+    head = f"PAGE: {' '.join(reader.title.split()) or url}\nADDRESS: {url}\n\nWHAT IT SAYS:\n"
+    room = max(600, size - len(head) - 40)
+    for_links = min(len(listed), room // 2)
+    body = text[: room - for_links]
+    if len(text) > len(body):
+        body += "\n... (the page goes on)"
+    cut = listed[:for_links]
+    cut = cut[: cut.rfind("\n")] if len(listed) > for_links and "\n" in cut else cut
+    return head + body + ("\n\nLINKS ON IT (use these addresses exactly, never make one up):\n" + cut if cut else "")
+
+
+# A web address or a site's name (books.toscrape.com), not an e-mail address and not a file name such as app.py.
+_SITE_RE = re.compile(r"https?://\S+|(?<![@\w.-])(?:[a-z0-9-]+\.)+(?:com|org|net|io|ai|dev|gov|edu|app|info|co|uk|de|fr|us|ca|au)\b(?!@)", re.I)
+
+
 def wants_agent(prompt: str) -> bool:
     """True when the request is about files or commands here, so it needs hands and not only words."""
     p = (prompt or "").strip()
@@ -199,6 +284,8 @@ def wants_agent(prompt: str) -> bool:
     if outside and (re.search(r"\btools?\b", p, re.I) or any(re.search(rf"\b{re.escape(str(word))}\b", p, re.I) for name, spec in outside.items() for word in [name, *(spec.get("words") or [])])):
         return True
     if _REMOVE_RE.search(p) and (_CODE_RE.search(p) or _PLACE_RE.search(p) or _names_a_home_folder(p)):
+        return True
+    if _SITE_RE.search(p):  # a question about a named site is answered from the site, fetched, and not from memory
         return True
     return ws.prompt_requests_workspace_action(p) or bool(_ACT_RE.search(p) and (_PLACE_RE.search(p) or _names_a_home_folder(p)))
 
@@ -1225,12 +1312,52 @@ class Agent:
         return " ".join(sorted(n[len(here):] if n.startswith(here) else n for n in names)) or cmd
 
     def do_web(self, a: dict[str, Any]) -> str:
+        if not re.match(r"^https?://", str(a.get("url") or "")) and _SITE_RE.fullmatch(str(a.get("url") or "").strip().split("/")[0]):
+            a = {**a, "url": "https://" + str(a["url"]).strip()}
         self._say("Fetch", a["url"])
         # Opening a page only reads, so a link found on another page is followed without asking. Rules and the mode still apply.
         if not re.match(r"^https?://", a["url"]) or not self._allowed(f"web {a['url']}", "Fetch this page?", tool="Web", value=a["url"]):
             return "Not fetched: the user said no, or it is not a web address."
         self.emit("page", url=a["url"])  # told only once it is allowed: a program showing the page must not open it before the user's yes
-        return _clip(json.dumps(tools.compile_agent_web(a["url"])["ir"], ensure_ascii=False))
+        try:
+            from urllib.request import Request, urlopen
+            with urlopen(Request(a["url"], headers={"User-Agent": "NaluCLI/2.0"}), timeout=15) as got:
+                html = got.read(1_500_000).decode("utf-8", errors="replace")
+        except Exception as why:  # a wrong address is said plainly, with the way on
+            self._sub(f"Could not read it: {str(why)[:80]}", "warn")
+            return (f"Not read: {str(why)[:120]}. Nothing is known from this address. Do not guess another address and do not answer from memory: "
+                    "fetch the site's front page and use an address from its LINKS list, or answer that the page could not be read.")
+        page = read_page(html, a["url"], str(getattr(self, "_said", "")))
+        self.__dict__.setdefault("_web_read", []).append(ui.sanitize_terminal_text(read_page(html, a["url"], size=400_000)))
+        return ui.sanitize_terminal_text(page)
+
+    _COULD_NOT = re.compile(r"\b(could not|couldn't|cannot|can't|unable|was not able|not able to|did not load|failed to)\b", re.I)
+
+    def _not_from_the_site(self, task: str, text: str) -> str:
+        """Why an answer about a named web site is not accepted yet: the site was never read, or what is quoted is not
+        on the pages that were. '' when the answer stands, or when it says plainly that the site could not be read."""
+        if not _SITE_RE.search(task or ""):
+            return ""
+        pages = self.__dict__.get("_web_read", [])
+        if not pages:
+            if self._COULD_NOT.search(text) and not re.search(r"['\"\u201c\u2018][^'\"\u201d\u2019]{4,}['\"\u201d\u2019]", text):
+                return ""
+            return ("Result:\nNot accepted. The request names a web site and you have not read it. You do have the tool for it: "
+                    '{"tool":"web","url":"https://the-site"} reads a page. Fetch the site\'s front page now, then follow an address from its LINKS list. '
+                    "Never answer about a site from memory.")
+        read = " ".join(" ".join(pages).lower().split())
+        quoted = [q.strip() for q in re.findall(r"['\"\u201c\u2018]([^'\"\u201d\u2019\n]{4,90})['\"\u201d\u2019]", text)]
+        missing = [q for q in quoted if " ".join(q.lower().split()).rstrip(".,!?") not in read]
+        # "by Some Name": a maker's name is the thing most often added from memory, right or wrong. It stands only if a page says it.
+        makers = [m.strip() for m in re.findall(r"\bby ((?:[A-Z][\w.'-]+ ){1,3}[A-Z][\w.'-]+)", text)]
+        unsaid = list(dict.fromkeys(m for m in makers if " ".join(m.lower().split()).rstrip(".,!?") not in read))
+        if unsaid and not (len(quoted) >= 2 and len(missing) * 2 > len(quoted)):
+            return ("Result:\nNot accepted. The pages you read do not say: " + "; ".join(unsaid[:5]) + ". Give the answer again with only what the pages say. "
+                    "Leave out every name or fact the pages do not give.")
+        if len(quoted) >= 2 and len(missing) * 2 > len(quoted):
+            return ("Result:\nNot accepted. These are not on any page you read: " + "; ".join(missing[:5]) + ". Answer only with what the pages say. "
+                    "If the right page was not read yet, fetch it with an address from a LINKS list (never a made-up one), then answer.")
+        return ""
 
     _CLAIMS = (("pressed or clicked", re.compile(r"\b(pressed|clicked|tapped|selected|chose)\b", re.I)), ("wrote or typed", re.compile(r"\b(wrote|typed|entered|filled in)\b", re.I)))
 
@@ -1278,6 +1405,8 @@ class Agent:
         if done is None:
             done = self._outside_calls = []
         done.append((str(a.get("name")), free, not out.startswith("The tool reported an error")))
+        if str(a.get("server")) == "page" and not out.startswith("The tool reported an error"):
+            self.__dict__.setdefault("_web_read", []).append(out)  # a page read on screen counts as read, and answers are checked against it
         return _clip(out)
 
     # the loop
@@ -1348,6 +1477,7 @@ class Agent:
             schema = {"anyOf": [*SCHEMA["anyOf"], {"type": "object", "properties": {"tool": {"const": "mcp"}, **{k: {"type": "string"} for k in _MCP_ARGS}}, "required": ["tool", *_MCP_ARGS], "additionalProperties": False}]}
         msgs = [{"role": "system", "content": system}, {"role": "user", "content": start}]
         seen: dict[str, int] = {}
+        site_pushed, site_unconfirmed = 0, False
         claims_pushed = 0
         told: set[str] = set()
         answer, state = "", "stopped"
@@ -1425,12 +1555,20 @@ class Agent:
                 if missing:
                     msgs += [{"role": "assistant", "content": reply}, {"role": "user", "content": missing}]
                     continue
+                unread = self._not_from_the_site(task, str(act["text"]))
+                if unread and site_pushed < 2:  # a question about a site is answered from the site, or it says it could not
+                    site_pushed += 1
+                    msgs += [{"role": "assistant", "content": reply}, {"role": "user", "content": unread}]
+                    continue
+                if unread:
+                    act = {**act, "text": str(act["text"]).strip() + "\n\nCheck by Nalu: this was not confirmed from the site itself, so do not rely on it."}
+                    site_unconfirmed = True
                 unproven = self._unproven(str(act["text"]))
                 if unproven and claims_pushed < 2:  # it says it did what no tool call did: it gets two chances to do it or say so
                     claims_pushed += 1
                     msgs += [{"role": "assistant", "content": reply}, {"role": "user", "content": unproven}]
                     continue
-                answer, state = str(act["text"]).strip(), "broken" if self.broken else "done"
+                answer, state = str(act["text"]).strip(), "broken" if self.broken or site_unconfirmed else "done"
                 if unproven:  # still claiming: the user is told what really ran
                     ran = [name for name, free, ok in getattr(self, "_outside_calls", []) if ok and not free]
                     answer += "\n\nCheck by Nalu: that is not what ran. The only actions taken were: " + (", ".join(ran) or "none") + "."

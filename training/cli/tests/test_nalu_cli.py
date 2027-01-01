@@ -738,6 +738,10 @@ class TestAgent(unittest.TestCase):
         for q in ("what movies should I see", "how much is a coffee", "which phone should I buy"):
             self.assertFalse(a.wants_agent(q), q)
         self.assertFalse(a.wants_agent("hey, how are you?") or a.wants_agent("write me a poem"))
+        for q in ("What are the first three titles on books.toscrape.com?", "summarize https://example.org/post/1", "what does www.va.gov say about home loans"):
+            self.assertTrue(a.wants_agent(q), q)
+        for q in ("my email is sam@example.com, remember it", "is node.js faster than deno", "version 3.0.0 or 3.1", "what is a .com domain"):
+            self.assertFalse(a.wants_agent(q), q)
 
     def test_tables_line_up_and_history_is_cut_in_blocks(self) -> None:
         import nalu_fast_backend as b
