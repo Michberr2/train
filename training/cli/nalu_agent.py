@@ -1070,7 +1070,9 @@ class Agent:
         with three steps of looking around. In a larger project only the files the task names. Each goes through the
         same checks as a file the model reads itself: the user's rules decide whether it may be shown, and text
         written to give orders keeps it out. Nothing here is news to the model's tools: it is what read returns."""
-        if os.environ.get("NALU_PRELOAD") != "1":  # off unless asked for: with files shown ahead the 9B model edited from a blurred picture of them and five of twenty jobs failed (2026-12-28)
+        if os.environ.get("NALU_PRELOAD") != "1":  # off unless asked for. 2026-12-28: five of twenty jobs failed with it (the files then reached the model without line breaks).
+            # 2026-12-31, with readable numbered files: reads fell from 31 to 4 and steps from 117 to 96, but the run was no faster (329 s
+            # against 304 s: every step carries the files) and 17 of 20 passed against 19: it answers and finishes in haste from the copy.
             return ""
         found: list[Path] = []
         try:
@@ -1106,14 +1108,21 @@ class Agent:
             if self.quarantine_untrusted and self._shield.process(text, source="nalu_agent:read")["flagged"]:
                 continue  # it reads this one itself, where the warning and the asking apply
             used += len(text)
-            parts.append(f"--- {self._short(f)} ({text.count(chr(10)) + (not text.endswith(chr(10)))} lines, whole file) ---\n{clean(text)}")
+            # Set out exactly as read gives a file (numbered lines), so there is nothing a second read would add.
+            try:
+                shown = tools.read_workspace_file(str(f), 1, 100000)
+                numbered = clean(shown["content"]) if shown.get("ok") else clean(text)
+            except Exception:
+                numbered = clean(text)
+            parts.append(f"--- read of {self._short(f)}: all {text.count(chr(10)) + (not text.endswith(chr(10)))} lines, the whole file ---\n{numbered.rstrip()}\n(end of file)")
         listing = ""
         if len(found) > 12:
             listing = "Files here: " + ", ".join(self._short(f) for f in found[:60]) + "\n"
         if not parts:
             return listing
         self._ahead = f"{len(parts)} small file{'s' if len(parts) != 1 else ''} read ahead"
-        return listing + "These files are already read for you, exactly as they are on disk. Do not read them again; act on them.\n" + "\n".join(parts) + "\n"
+        return (listing + "These files have ALREADY been read for you, just now, whole, exactly as read gives them (the number and the | in front of a line are not part of the file). "
+                "Reading one of them again gives the very same text and wastes a step: go straight to the edit, the run or the answer.\n" + "\n".join(parts) + "\n")
 
     def do_read(self, a: dict[str, Any]) -> str:
         p, why = self._path(a["path"])
