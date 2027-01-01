@@ -1925,6 +1925,12 @@ class Agent:
                     told.add("files")
                     msgs += [{"role": "assistant", "content": reply}, {"role": "user", "content": "The question asks which FILES, and your answer names no file. Find the file names with your tools (for commits: git log --name-only, with the number asked for) and answer with the list of files."}]
                     continue
+                if "ran" not in told and not self.commands and step < MAX_STEPS - 2 and re.search(r"(?i)\bwhat\b.{0,80}\b(?:returns?|prints?|outputs?|evaluates? to)\b", task) and re.search(r"\w\(.*\)", task):
+                    # What a call returns is found by making the call, not by reading: read, the model tidies what it
+                    # sees (seen: a deliberate typo in a string "corrected" in the answer, 2 of about 10 runs).
+                    told.add("ran")
+                    msgs += [{"role": "assistant", "content": reply}, {"role": "user", "content": "You worked that out by reading. Reading is not proof: make the call itself with run (for Python: python3 -c \"import ...; print(repr(...))\"), changing nothing, and answer with exactly what it prints, character for character."}]
+                    continue
                 unproven = self._unproven(str(act["text"]))
                 if unproven and claims_pushed < 2:  # it says it did what no tool call did: it gets two chances to do it or say so
                     claims_pushed += 1
