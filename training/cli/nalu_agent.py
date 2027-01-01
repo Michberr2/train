@@ -1834,7 +1834,7 @@ class Agent:
                 # The answer shown in the last step was checked and sent back: it is marked as a draft, and a window
                 # that shows answers (the desktop's) takes it down, so the corrected one does not follow it as if both held.
                 self.emit("retract")
-                self._sub("That was a draft: it was checked and sent back. The corrected answer follows.", "muted")
+                self._sub("That was a draft: it was checked and sent back. The corrected answer follows.", "muted", quiet=True)  # a window takes the draft down (retract); the note would stick to the step before it
             self.emit("thinking", step=step)
             live = ui.LiveReply("Thinking" if step == 1 else f"Step {step}")
             shown = 0
