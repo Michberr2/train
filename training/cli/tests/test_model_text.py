@@ -51,5 +51,19 @@ class ModelText(unittest.TestCase):
         self.assertIn("first\n    second\nthird", out)
 
 
+class NameDefinedElsewhere(unittest.TestCase):
+    def test_the_file_that_defines_a_missing_name_is_named(self):
+        import tempfile
+        from pathlib import Path as P
+        with tempfile.TemporaryDirectory() as d:
+            (P(d) / "textstats.py").write_text("def word_count(text):\n    return 0\n")
+            one = a.Agent.__new__(a.Agent)
+            one.root = P(d)
+            said = one._name_defined_elsewhere("NameError: name 'word_count' is not defined")
+            self.assertIn("from textstats import word_count", said)
+            self.assertEqual(one._name_defined_elsewhere("NameError: name 'nowhere' is not defined"), "")
+            self.assertEqual(one._name_defined_elsewhere("AssertionError: 2 != 1"), "")
+
+
 if __name__ == "__main__":
     unittest.main()

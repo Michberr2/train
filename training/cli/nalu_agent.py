@@ -1441,7 +1441,27 @@ class Agent:
             self.failing.pop(about, None)
         elif _CHECK_RE.search(cmd) and proc.returncode != 127 and not _NO_TOOL_RE.search(out):
             self.failing[about] = f"`{cmd[:120]}` ended with exit code {proc.returncode}"
-        return f"{note}Exit code {proc.returncode}.\n{out or '(no output)'}" + self._same_failure(cmd, good, out)
+        return f"{note}Exit code {proc.returncode}.\n{out or '(no output)'}" + self._same_failure(cmd, good, out) + ("" if good else self._name_defined_elsewhere(out))
+
+    def _name_defined_elsewhere(self, out: str) -> str:
+        """For `NameError: name 'x' is not defined`: the file here that does define x, and the import line that is missing.
+        Seen 2026-12-31: eight steps went on a test file that never imported the module it tested."""
+        found = re.findall(r"NameError: name '([A-Za-z_]\w*)' is not defined", out)
+        if not found:
+            return ""
+        name = found[-1]
+        try:
+            files = [f for f in sorted(self.root.glob("*.py"))[:40] if f.stat().st_size < 200_000]
+        except OSError:
+            return ""
+        for f in files:
+            try:
+                if re.search(rf"^(?:def|class)\s+{re.escape(name)}\b|^{re.escape(name)}\s*=", f.read_text(encoding="utf-8"), re.M):
+                    return (f"\n\n`{name}` is defined in {f.name}. The file that failed does not import it: put `from {f.stem} import {name}` "
+                            f"(or `from {f.stem} import *`) with the imports at the very top of that file, not under `if __name__`.")
+            except (OSError, UnicodeDecodeError):
+                continue
+        return ""
 
     def _same_failure(self, cmd: str, good: bool, out: str) -> str:
         """Words for the model when a command fails in exactly the way it failed last time, after a change meant to fix it."""
