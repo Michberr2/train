@@ -411,7 +411,31 @@ def wants_agent(prompt: str) -> bool:
         return True
     if _CURRENT_RE.search(p) and (p.endswith("?") or re.match(r"(?i)(who|what|when|where|which|how|is|are|did|does|do|has|have|will|tell me|find|look|search|google)\b", p)):
         return True  # the world as it is now: looked up
-    return ws.prompt_requests_workspace_action(p) or bool(_ACT_RE.search(p) and (_PLACE_RE.search(p) or _names_a_home_folder(p)))
+    if ws.prompt_requests_workspace_action(p) or bool(_ACT_RE.search(p) and (_PLACE_RE.search(p) or _names_a_home_folder(p))):
+        return True
+    return _names_code_here(p)
+
+
+_IDENT_RE = re.compile(r"(?<![\w./@-])(?:[a-z]+[A-Z]\w+|[A-Za-z]+_\w+|[A-Za-z_]\w{2,}(?=\(\)))(?![\w./-])")
+
+
+def _names_code_here(p: str) -> bool:
+    """A name written as code (plainStep, read_page, main()) that is defined in this folder's files: the question is
+    about this code, so it is read, not remembered. Seen 2026-12-31: asked where a function was defined, the chat model
+    made up a file path and a caller."""
+    names = list(dict.fromkeys(_IDENT_RE.findall(p)))[:3]
+    if not names or len(p) > 600:
+        return False
+    root = Path.cwd()
+    if root == Path.home() or not ((root / ".git").exists() or any(root.glob("*.py")) or (root / "package.json").exists()):
+        return False
+    for name in names:
+        try:
+            if tools.grep_workspace(rf"(?:def|function|class|const|let|var|fn|func|type|interface)\s+{re.escape(name)}\b|^\s*(?:(?:async|static|public|private|export)\s+)*{re.escape(name)}\s*\(.*\)\s*[:{{]", str(root), max_hits=1).get("lines"):
+                return True
+        except Exception:
+            continue
+    return False
 
 
 # --- answers that need no model -------------------------------------------------------------------
@@ -1125,6 +1149,31 @@ class Agent:
         return (listing + "These files have ALREADY been read for you, just now, whole, exactly as read gives them (the number and the | in front of a line are not part of the file). "
                 "Reading one of them again gives the very same text and wastes a step: go straight to the edit, the run or the answer.\n" + "\n".join(parts) + "\n")
 
+    def _names_found(self, task: str) -> str:
+        """Where the code names in the request are written in this folder, searched before the first step. Seen 2026-12-31:
+        asked where a function was defined, the model read fifteen files one after another and never searched."""
+        if len(task) > 600:
+            return ""
+        out = []
+        for name in list(dict.fromkeys(_IDENT_RE.findall(task)))[:3]:
+            try:
+                r = tools.grep_workspace(rf"\b{re.escape(name)}\b", str(self.root), max_hits=14)
+            except Exception:
+                continue
+            def around(ln: str) -> str:
+                # A long line is shown around the name, not from its start: the name itself must be in view.
+                ln = ln.replace(f"{self.root}/", "")
+                at = ln.find(name, ln.find(":", ln.find(":") + 1) + 1)
+                if len(ln) <= 240 or at < 200:
+                    return ln[:240]
+                head = ":".join(ln.split(":", 2)[:2])
+                return f"{head}: ...{ln[at - 110:at + 130]}"
+
+            lines = [around(ln) for ln in r.get("lines") or []]
+            if lines:
+                out.append(f"A search made just now for `{name}` in this folder found every place it is written" + (" (the first 14)" if len(lines) >= 14 else "") + ":\n" + clean("\n".join(lines)))
+        return ("\n".join(out) + "\nThese lines are exact: answer where a name is defined or used from them, and read a file only for what they do not show.\n") if out else ""
+
     def do_read(self, a: dict[str, Any]) -> str:
         p, why = self._path(a["path"])
         if p is None:
@@ -1722,6 +1771,7 @@ class Agent:
         rules = session.project_notes(self.root)
         start = f"The current folder is {self.root} (paths start here) and the home folder is {Path.home()}. In the current folder: {ws.summarize_directory(self.root, 40)}\n" + (f"{rules}\n" if rules else "") + (f"Earlier talk:\n{earlier}" if earlier else "") + (f"{notes}\n" if notes else "") + ("Plan mode: only look. Change nothing; in answer, list the exact changes and commands you would make.\n" if self.mode == "plan" else "") + _tools_note(task_text) + f"Task: {task_text}"
         start += self._at_hand(task, {str(Path(a)) for a in attached})
+        start += self._names_found(task)
         if re.search(r"\b(whole|entire|full|all of my|everything on)\b.{0,30}\b(computer|mac|macbook|laptop|disk|drive)\b|what(?:'s| is) on my (?:computer|mac|macbook|laptop)", task, re.I):
             # Asked about the whole computer: it is looked over once, here, and not folder by folder for twenty steps.
             start += "A survey of the user's home folder, made just now. Answer from it:\n" + self.do_survey({"path": "~"}) + "\n"

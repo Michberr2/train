@@ -1018,5 +1018,23 @@ class TestNaluHuntGame(unittest.TestCase):
             self.assertIn("EATEN:", proc.stdout)
 
 
+class NamesCodeHere(unittest.TestCase):
+    def test_a_question_about_a_name_defined_here_goes_to_the_agent(self):
+        import os, tempfile
+        from pathlib import Path as P
+        import nalu_agent as ag
+        with tempfile.TemporaryDirectory() as d:
+            (P(d) / "bridge.ts").write_text("class B {\n  plainStep(agent: string): string {\n    return agent\n  }\n}\nimport { useEffect } from 'react'\nuseEffect(() => {})\n")
+            (P(d) / "package.json").write_text("{}")
+            was = os.getcwd()
+            os.chdir(d)
+            try:
+                self.assertTrue(ag.wants_agent("Where is the function plainStep defined and what calls it?"))
+                self.assertFalse(ag.wants_agent("explain how useEffect works"))  # used here, defined elsewhere
+                self.assertFalse(ag.wants_agent("what is a snake_case name?"))
+            finally:
+                os.chdir(was)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
