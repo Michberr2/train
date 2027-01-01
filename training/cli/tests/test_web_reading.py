@@ -62,6 +62,16 @@ class FromTheSite(unittest.TestCase):
         one.__dict__["_web_read"] = list(pages)
         return one
 
+    def test_today_in_a_question_about_this_folder_needs_no_web_search(self):
+        said = "Nothing is due today: 14 posts are held until their pictures are approved."
+        fresh = self.agent([])
+        self.assertIn("lookup", fresh._not_from_the_site("is anything going out today?", said))  # nothing was looked at
+        looked = self.agent([])
+        looked.__dict__["_looked_here"] = 2
+        self.assertEqual(looked._not_from_the_site("is anything going out today?", said), "")
+        self.assertIn("lookup", looked._not_from_the_site("who won the game today?", "The Jets won."))  # the world, whatever was read here
+        self.assertIn("have not read it", looked._not_from_the_site(self.TASK, "They are 'Gone Girl' and 'The Silent Patient'."))
+
     def test_an_answer_with_nothing_read_is_sent_back(self):
         self.assertIn("have not read it", self.agent([])._not_from_the_site(self.TASK, "They are 'Gone Girl' and 'The Silent Patient'."))
         self.assertIn("have not read it", self.agent([])._not_from_the_site(self.TASK, "I cannot browse, but they are 'Gone Girl' and 'The Silent Patient'."))

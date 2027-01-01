@@ -398,7 +398,7 @@ def _chat_backend(prompt: str, *, deep_verify: bool = False, stream_to_tty: bool
     return res
 
 
-def cmd_ask(prompt: str, *, deep_verify: bool = False, raw_json: bool = False) -> int:
+def cmd_ask(prompt: str, *, deep_verify: bool = False, raw_json: bool = False, hands: bool = True) -> int:
     global _LAST_AI_REPLY
     no = perms.never(prompt)
     if no:  # turned down here: the small model cannot be relied on to
@@ -420,6 +420,11 @@ def cmd_ask(prompt: str, *, deep_verify: bool = False, raw_json: bool = False) -
     if not reply and res.get("error"):
         print(red(f"Error: {res['error']}"))
         return 1
+    if hands and not deep_verify and not memory.is_note(prompt) and agent.chat_offers_a_look(reply):
+        # It guessed about this project and offered to open the files: the guess is not kept, the files are read.
+        if res.get("streamed"):
+            print(dim("\n  That was from memory. Reading the project to answer it properly."))
+        return cmd_agent(prompt)
     _LAST_AI_REPLY = reply.strip()
     memory.save(prompt, _LAST_AI_REPLY)
     if _SESSION is not None:
@@ -2124,7 +2129,7 @@ def _print_mode(args: argparse.Namespace) -> int:
     if args.output_format == "stream-json":
         return _stream_mode(prompt, acts=acts, auto_yes=args.yes_all)
     if not as_json:
-        return cmd_agent(prompt, auto_yes=args.yes_all) if acts else cmd_ask(prompt, deep_verify=args.verify)
+        return cmd_agent(prompt, auto_yes=args.yes_all) if acts else cmd_ask(prompt, deep_verify=args.verify, hands=not args.no_tools)
     import contextlib
     import io
 
@@ -2134,6 +2139,13 @@ def _print_mode(args: argparse.Namespace) -> int:
     no = perms.never(prompt)
     if no:
         out.update(ok=False, state="declined", reply=perms.decline(no))
+    elif not acts:
+        res = _chat_backend(prompt, deep_verify=args.verify, notes=memory.recall(prompt))
+        reply = str(res.get("reply") or res.get("response") or res.get("text") or "").strip()
+        # A guess about this project that offers to open its files: the files are read instead.
+        acts = bool(reply) and not args.no_tools and not args.verify and not memory.is_note(prompt) and agent.chat_offers_a_look(reply)
+    if no:
+        pass
     elif acts:
         with contextlib.redirect_stdout(shown):
             mark = session.edit_mark(code_eng.BACKUP_DIR)
@@ -2144,8 +2156,6 @@ def _print_mode(args: argparse.Namespace) -> int:
         if res.get("error"):
             out["error"] = res["error"]
     else:
-        res = _chat_backend(prompt, deep_verify=args.verify, notes=memory.recall(prompt))
-        reply = str(res.get("reply") or res.get("response") or res.get("text") or "").strip()
         if reply and _SESSION is not None:
             _SESSION.add(prompt, reply)
         out.update(ok=bool(reply) and not res.get("offline"), state="done" if reply else "error", reply=reply)

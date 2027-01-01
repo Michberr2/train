@@ -611,6 +611,57 @@ class TestAgent(unittest.TestCase):
         self.assertIn("Not done, you said no: rm calc.py", out)
         self.assertEqual((res["ok"], res["state"], len(asked)), (False, "refused", 1))
 
+    def test_the_same_step_a_third_time_is_not_taken_and_an_answer_is_asked_for(self) -> None:
+        read = {"tool": "read", "path": "calc.py", "from": 1}
+        res, root, heard, asked, out = self._go([read, read, read, {"tool": "answer", "text": "add subtracts: that is the bug."}])
+        self.assertIn("three times", heard[3])
+        self.assertEqual(out.count("Read("), 2)  # the third is not run
+        self.assertEqual((res["ok"], res["state"]), (True, "done"))
+        self.assertIn("add subtracts", res["answer"])
+        res, root, heard, asked, out = self._go([{"tool": "list", "path": "calc.py"}, read, read, read, read])
+        self.assertIn("def add", heard[1])  # asked to list a file, it is given the file
+        self.assertIn("kept repeating", res["answer"])
+        self.assertIn("def add", res["answer"])
+        self.assertEqual(res["answer"].count("def add"), 1)  # each thing once
+        for junk in ("UNTRUSTED_TOOL_OUTPUT", "You already did exactly this", "No folder at"):
+            self.assertNotIn(junk, res["answer"])
+
+    def test_asked_how_it_explains_and_does_not_do(self) -> None:
+        import nalu_agent as a
+
+        for q in ("how do I install it on my phone?", "How can I start the dashboard", "what port does the dashboard use?", "how to deploy this", "what is the command to build it?"):
+            self.assertTrue(a.asks_how(q), q)
+        for q in ("install it on my phone", "how do I install it? go ahead and do it", "run the tests", "can you start the dashboard", "why does app.py crash"):
+            self.assertFalse(a.asks_how(q), q)
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        root = Path(d.name).resolve()
+        (root / "install.sh").write_text("touch installed.txt\n")
+        bot = a.Agent(root, yes=True, ask=lambda q: "y")
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()):
+            bot.__dict__["_asked_how"] = True
+            said = bot.do_run({"tool": "run", "command": "bash install.sh"})
+            self.assertIn("Not run", said)
+            self.assertFalse((root / "installed.txt").exists())
+            self.assertNotIn("Not run", bot.do_run({"tool": "run", "command": "cat install.sh"}))  # looking is still allowed
+            self.assertNotIn("Not run", bot.do_run({"tool": "run", "command": "python3 -m unittest -q"}))  # and so is a check
+            bot.__dict__["_asked_how"] = False
+            bot.do_run({"tool": "run", "command": "bash install.sh"})
+        self.assertTrue((root / "installed.txt").exists())  # asked to do it, it is done
+
+    def test_a_shortened_note_says_that_it_is_shortened(self) -> None:
+        import nalu_memory as m
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(m, "FILE", Path(d) / "n" / "mem.sqlite"):
+            self.assertTrue(m.save("which otter networks exist", "There are eight: " + ", ".join(f"network number {n}" for n in range(1, 40))))
+            with mock.patch.object(m, "SESSION", "another window"):
+                cut = m.recall("otter networks")
+            self.assertIn("this note stops here", cut)  # it is not taken for the whole answer
+            self.assertNotIn("network number 39", cut)
+
     def test_memory_lasts_between_windows_and_keeps_no_secrets(self) -> None:
         import nalu_memory as m
         from unittest import mock
@@ -624,6 +675,7 @@ class TestAgent(unittest.TestCase):
                 self.assertIn("4310", m.recall("what did we do last time"))
                 self.assertEqual(m.recall("write a haiku on rain"), "")
                 self.assertEqual(m.recall('"*) OR (NEAR'), "")
+                self.assertNotIn("stops here", m.recall("which port was falcon on?"))  # a short answer is whole
             raw = m.FILE.read_bytes()
             self.assertFalse(b"hunter2" in raw or b"abc" in raw)
             self.assertEqual(m.FILE.stat().st_mode & 0o777, 0o600)

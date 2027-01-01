@@ -156,11 +156,15 @@ def cycle_mode() -> str:
     return new
 
 
+def today_is() -> str:
+    return datetime.now().strftime("Today is %A, %B %-d, %Y.")
+
+
 def where_i_am() -> str:
     """For plain chat, which has no tools itself: where it runs, so it never says it cannot see the computer."""
     here = Path.cwd()
     return (
-        f"You run on the user's own Mac, in the folder {here}, which holds: {ws.summarize_directory(here, 40)}. "
+        f"{today_is()} You run on the user's own Mac, in the folder {here}, which holds: {ws.summarize_directory(here, 40)}. "
         "You can read, change and run anything on this computer, in any folder: requests about files are handed to your tools. "
         "Never say you cannot see their files or ask for a link or a paste. "
         "In this reply you have only the folder names above, so do not make up what is inside a file: offer to open it."
@@ -417,7 +421,104 @@ def wants_agent(prompt: str) -> bool:
         return True  # the world as it is now: looked up
     if ws.prompt_requests_workspace_action(p) or bool(_ACT_RE.search(p) and (_PLACE_RE.search(p) or _names_a_home_folder(p))):
         return True
-    return _names_code_here(p)
+    if (_HERE_RE.search(p) or _DO_IT_RE.search(p)) and _in_project():
+        return True  # "when was the last change made here?", "how do I install it?": asked in a project, it is about the project
+    return _names_code_here(p) or _names_a_part_here(p)
+
+
+_PLAIN_NAMES = frozenset({"about", "build", "cache", "common", "config", "content", "default", "example", "examples", "general", "global", "images", "license", "local", "notes", "output", "public", "research", "shared", "static", "types", "utils", "vendor"})
+
+
+def _names_a_part_here(p: str) -> bool:
+    """A question that uses the name of a folder or file at the top of this project (its dashboard, its scheduler): it
+    is about this project, so the project is read. Seen 2027-01-01: "what port does the dashboard use?" went to plain
+    chat, which showed a command it never ran and made up port 3000."""
+    if len(p) > 600 or not (_ACT_RE.search(p) or p.endswith("?") or re.match(r"(?i)(how|who|when|does|do|is|are|can|tell me)\b", p)):
+        return False
+    root = Path.cwd()
+    if root == Path.home() or not ((root / ".git").exists() or (root / "package.json").exists() or (root / "pyproject.toml").exists()):
+        return False
+    words = {w.lower() for w in re.findall(r"[A-Za-z][\w-]{4,}", p)} - _PLAIN_NAMES
+    if not words:
+        return False
+    try:
+        tops = [e for e in root.iterdir() if not e.name.startswith(".") and e.name != "node_modules"]
+        parts = tops + [e for d in tops if d.is_dir() and d.name in ("src", "app", "lib", "packages", "cmd") for e in d.iterdir()]
+    except OSError:
+        return False
+    for e in parts:
+        name = e.name.lower() if e.is_dir() else e.stem.lower()
+        if name in words or (name.endswith("s") and name[:-1] in words) or name + "s" in words:
+            return True
+    return False
+
+
+def _seen_so_far(msgs: list[dict[str, Any]]) -> list[str]:
+    """One plain line for each different result the model was given, for a job that ends without an answer: no
+    wrapping marks of the tool output, no notes addressed to the model, nothing twice, no failed looks."""
+    lines: list[str] = []
+    for m in msgs:
+        text = str(m.get("content") or "")
+        if m.get("role") != "user" or not text.startswith("Result:\n"):
+            continue
+        text = re.sub(r"</?UNTRUSTED_TOOL_OUTPUT[^>]*>", " ", text[8:])
+        text = text.split("\nYou already did exactly this.")[0]
+        line = " ".join(text.split())[:300]
+        if line and not line.startswith(("No folder at", "No file at", "No file with", "Nothing found", "That failed")) and line not in lines:
+            lines.append(line)
+    return lines
+
+
+# Words that make a question about the world whatever else it says. Without one of them, a word such as "today" or
+# "currently" can just as well be about this folder.
+_WORLD_RE = re.compile(
+    r"(?i)\b(newest|latest|most recent|who won|who is the|weather|forecast|stock price|share price|price of|exchange rate|temperature|"
+    r"what time is it in|score|standings|news|headlines?|wikipedia|look (?:it |this |that )?up|search the web|google)\b|\btime (?:is it )?in [A-Z]")
+
+
+# "how do I install it on my phone?" in a project whose scripts folder holds the installer: chat offered a general walk-through.
+_DO_IT_RE = re.compile(r"(?i)\b(?:install|run|start|build|deploy|test|launch|set up|configure|update|use)\s+(?:it|this|that)\b")
+_HOW_RE = re.compile(r"(?i)\s*(?:and |so |ok,? |okay,? |hey,? )?(?:how (?:do|can|would|should|could|does) (?:i|we|you|one|someone|it)\b|how to\b|what(?:'s| is| are) the (?:command|way|steps?)\b|what do i (?:need|have) to\b|is there a way to\b|what (?:\w+ ){0,3}does\b|which (?:\w+ ){0,3}does\b)")
+_DO_NOW_RE = re.compile(r"(?i)\b(?:do it|go ahead|(?:and|then) (?:do|run|install|start|build|deploy) (?:it|that|this)|for me)\b")
+_CHECKS_RE = re.compile(r"(?:cd\s+\S+$|python[\d.]*\s+-m\s+(?:pytest|unittest)\b|pytest\b|npm\s+(?:run\s+)?test\b|npx\s+(?:jest|vitest|tsc)\b|node\s+--test\b|cargo\s+(?:test|check)\b|go\s+(?:test|vet)\b|swift\s+test\b|tsc\b|ruff\b|mypy\b|python[\d.]*\s+[\w./-]*test[\w./-]*\.py\b)")
+
+
+def asks_how(task: str) -> bool:
+    """The request asks how a thing is done or what something is, and does not ask for it to be done."""
+    return bool(_HOW_RE.match(task or "")) and not _DO_NOW_RE.search(task or "")
+
+
+_HERE_RE = re.compile(r"(?i)\b(?:changed?|changes|made|done|happen(?:ed|ing)?|going on|broken?|wrong|new|left|missing|used|set up|work(?:s|ing)?)\b[^.?!]{0,40}\b(?:in |around )?here\b|\bhere\b[^.?!]{0,40}\b(?:changed?|changes|broken?|wrong|missing|set up)\b")
+
+
+def _in_project() -> bool:
+    root = Path.cwd()
+    return root != Path.home() and ((root / ".git").exists() or (root / "package.json").exists() or (root / "pyproject.toml").exists())
+
+
+def chat_offers_a_look(reply: str) -> bool:
+    """A plain-chat answer, given inside a project, that offers to open or search its files: the answer was a guess about
+    this project, so the agent takes the look instead. Seen 2027-01-01 in a project that posts to eight networks: "which
+    networks can it post to?" got eight names that were "almost certainly" right and an offer to open the source."""
+    reply = reply or ""
+    if not _in_project():
+        return False
+    if _OFFER_RE.search(reply) or _SEND_ME_RE.search(reply):
+        return True
+    # It names two or more of this project's own top files or folders, which it has not opened: it is telling the user
+    # where to look ("check the .env file, then the local-models/ folder") instead of looking.
+    try:
+        tops = {e.name for e in Path.cwd().iterdir() if len(e.name) > 2 and e.name not in (".git", "node_modules")}
+    except OSError:
+        return False
+    named = {w.strip("/") for w in re.findall(r"[`*]{1,3}([\w./-]{3,})[`*]{1,3}", reply)}
+    return len(named & tops) >= 2
+
+
+# The chat model asking the user to fetch what is on this disk: "please open the src/ folder and share the code".
+_SEND_ME_RE = re.compile(
+    r"(?i)\b(?:please|can you|could you|you(?:'ll| will)? need to)\s+(?:open|share|paste|send|provide|show me|upload|check)\b[^.\n]{0,100}\b(?:files?|folders?|code|config(?:uration)?|contents?|script|json)\b"
+    r"|\bI (?:can(?:no|')t|cannot|do(?:n't| not)|am unable to)\s+(?:see|access|open|read|view|have access to)\b[^.\n]{0,80}\b(?:files?|folders?|project|code|repo(?:sitory)?|config(?:uration)?|mac|computer|disk)\b")
 
 
 _IDENT_RE = re.compile(r"(?<![\w./@-])(?:[a-z]+[A-Z]\w+|[A-Za-z]+_\w+|[A-Za-z_]\w{2,}(?=\(\)))(?![\w./-])")
@@ -973,11 +1074,35 @@ class Agent:
         p, why = self._path(a["path"])
         if p is None:
             return why
+        if p.is_file():  # asked to list a file, it is given the file: "No folder at" sent the model round in circles
+            return self.do_read({"tool": "read", "path": a["path"]})
         self._say("List", self._short(p))
         if not p.is_dir():
             return f"No folder at {a['path']}."
         dirs = [d.is_dir() for d in p.iterdir()]
-        return f"{sum(dirs)} folders and {len(dirs) - sum(dirs)} files, hidden ones included: {ws.summarize_directory(p, max_entries=80)}"
+        return f"{sum(dirs)} folders and {len(dirs) - sum(dirs)} files, hidden ones included: {ws.summarize_directory(p, max_entries=80)}" + self._same_name(p)
+
+    def _same_name(self, p: Path) -> str:
+        """Other folders of this project with the same name as the one listed. Seen 2027-01-01: asked how many test
+        files the project had, the model listed tests/ and answered for the project; a second tests/ sat one level down."""
+        try:
+            p.relative_to(self.root)
+        except ValueError:
+            return ""
+        if p == self.root:
+            return ""
+        others, seen = [], 0
+        for folder, dirs, _ in os.walk(self.root):
+            dirs[:] = sorted(d for d in dirs if d not in session._SKIP and not d.startswith("."))
+            seen += len(dirs)
+            others += [Path(folder) / d for d in dirs if d == p.name and Path(folder) / d != p]
+            if seen > 5000 or len(others) > 20:
+                break
+        if not others:
+            return ""
+        return (f"\n(This is one of {len(others) + 1} folders named {p.name} in the project. The others: "
+                + ", ".join(self._short(o) for o in others[:6]) + (" and more" if len(others) > 6 else "")
+                + ". What is listed here says nothing about them: for a count over the whole project use find.)")
 
     _KINDS = {
         "pictures": {".jpg", ".jpeg", ".png", ".heic", ".gif", ".webp", ".tiff", ".raw", ".svg", ".psd"},
@@ -1202,6 +1327,8 @@ class Agent:
         p, why = self._path(a["path"])
         if p is None:
             return why
+        if p.is_dir():  # asked to read a folder, it is given what the folder holds: "not there" was untrue and led nowhere
+            return self.do_list({"tool": "list", "path": a["path"]})
         lo = max(1, int(a.get("from") or 1))
         r = tools.read_workspace_file(str(p), lo, lo + 199)
         if not r["ok"]:
@@ -1209,7 +1336,7 @@ class Agent:
             return f"No file at {a['path']}. In that folder: {ws.summarize_directory(p.parent, 40)}"
         body, last = "", lo - 1
         for ln in r["content"].splitlines():
-            if len(body) + len(ln) > READ_SHOWN and body:
+            if len(body) + len(ln) > self.__dict__.get("_read_shown", READ_SHOWN) and body:
                 break
             body += ln[:SHOWN] + "\n"
             last += 1
@@ -1229,8 +1356,9 @@ class Agent:
         p, why = self._path(a["path"])
         if p is None:
             return why
-        hits = session.find_files(a["name"], p, limit=50)
-        self._say("Find", f"{a['name']!r}", f"{len(hits)} found" + (", the newest first" if len(hits) > 1 else ""))
+        hits = session.find_files(a["name"], p, limit=51)
+        more, hits = len(hits) > 50, hits[:50]
+        self._say("Find", f"{a['name']!r}", ("more than 50 found" if more else f"{len(hits)} found") + (", the newest first" if len(hits) > 1 else ""))
         if not hits:
             inside = self._inside(str(a["name"]), p)  # the name of a function or a word is not the name of a file
             return f"No file with {a['name']!r} in its name under {self._short(p)}. " + (inside or "Try a shorter part of the name, or search for words inside files.")
@@ -1249,7 +1377,14 @@ class Agent:
                 pass
             return lead + hit
 
-        return _clip("\n".join(sized(h) for h in hits), 5000) + ("\nThe line counts are exact: do not read a file only to count or compare its length." if len(hits) > 1 else "")
+        # The count comes first and is exact: asked how many test files there were, the model counted a list of 15 as 16.
+        per: dict[str, int] = {}
+        for h in hits:
+            per[(lead + h).rpartition("/")[0] or "."] = per.get((lead + h).rpartition("/")[0] or ".", 0) + 1
+        split = ": " + ", ".join(f"{n} in {folder}/" if folder != "." else f"{n} at the top" for folder, n in list(per.items())[:8]) if 1 < len(per) <= 8 else ""
+        counted = ("(more than 50 files fit: these are the 50 changed last, so this list cannot be used to count them)\n" if more
+                   else f"(counted exactly: {len(hits)} file{'' if len(hits) == 1 else 's'} fit{'s' if len(hits) == 1 else ''}{split})\n")
+        return counted + _clip("\n".join(sized(h) for h in hits), 5000) + ("\nThe line counts are exact: do not read a file only to count or compare its length." if len(hits) > 1 else "")
 
     def _inside(self, word: str, p: Path) -> str:
         """Where a word that names no file is written inside files: what the search tool would have shown."""
@@ -1477,6 +1612,12 @@ class Agent:
         if self.mode == "plan" and not perms.only_looks(cmd):
             self._sub("Plan only, so not run.")
             return "Plan mode: only commands that look (ls, cat, grep, git status, git diff) are run. This one was NOT run. Describe it in answer as a step of the plan."
+        if self.__dict__.get("_asked_how") and not perms.only_looks(cmd) and not all(_CHECKS_RE.match(part) for part in perms.split_command(cmd) or [cmd]):
+            # Asked how to do a thing, it is explained and not done. Seen 2027-01-01: "how do I install it on my phone?"
+            # ran the install script and put the app on the phone; "what port does the dashboard use?" started the server.
+            self._sub("Not run: you asked how, so I explain it and do not do it.")
+            return ("Not run, nothing was done: the user asked how this is done, they did not ask you to do it. Read the script or file this command would "
+                    "run, then explain the steps in answer, with the exact command for them to run. You may add that you can do it if they say so.")
         named = perms.from_outside(cmd, self._outside, self._said)
         if named and not why:
             why = f"{', '.join(named[:3])} was named by a file, page or command output, not by you"
@@ -1671,6 +1812,11 @@ class Agent:
         named, current = bool(_SITE_RE.search(task or "")), bool(_CURRENT_RE.search(task or "")) and wants_agent(task or "") and not _PLACE_RE.search(task or "")
         if not named and not current:
             return ""
+        if not named and self.__dict__.get("_looked_here") and not _WORLD_RE.search(task or ""):
+            # Only a word for the day made it "current", and files or commands here were read for it: the answer is
+            # about this folder. Seen 2027-01-01: "is anything scheduled to post today?" was answered from the project's
+            # own queue, then sent back for a web search that could know nothing of it.
+            return ""
         pages = self.__dict__.get("_web_read", [])
         if not pages:
             plain = self._COULD_NOT.search(text) and not re.search(r"['\"\u201c\u2018][^'\"\u201d\u2019]{4,}['\"\u201d\u2019]", text)
@@ -1758,6 +1904,16 @@ class Agent:
         for m in msgs[2:-4]:
             if len(m["content"]) > 160:
                 m["content"] = m["content"][:100] + " ... (cut to save room)" if m["role"] == "user" else json.dumps({"tool": json.loads(m["content"]).get("tool"), "note": "done earlier"})
+        # The last results are kept whole only while they fit. On the small model (4,096 tokens) two file reads did not,
+        # and the server refused the whole request: the job ended there (seen 2027-01-01).
+        for _ in range(8):
+            over = sum(len(m["content"]) for m in msgs) - room * 3
+            if over <= 0:
+                break
+            big = max(msgs[2:], key=lambda m: len(m["content"]), default=None)
+            if big is None or len(big["content"]) <= 600:
+                break
+            big["content"] = big["content"][: max(500, len(big["content"]) - over - 120)] + "\n... (the rest was cut to save room: read on from there if you need it)"
 
     def _unfinished(self, task: str, told: set[str]) -> str:
         """What is still missing when the model says it is done. Each reason is given once (a failing check three times), so it can still answer honestly."""
@@ -1785,15 +1941,18 @@ class Agent:
 
     def run(self, task: str, *, before: list[dict[str, str]] | None = None, notes: str = "") -> dict[str, Any]:
         t0 = time.monotonic()
+        self.__dict__["_asked_how"] = asks_how(task)
         srv = self._connect()
         room = max(1500, _context_size(srv["url"]) - MAX_TOKENS - 200)
+        self.__dict__["_read_shown"] = min(READ_SHOWN, max(1500, room))  # characters: about a third of a small model's room for one read, so two still fit
         earlier = "".join(f"{m['role']}: {str(m['content'])[:300]}\n" for m in (before or [])[-4:])
         task_text, attached = session.expand_mentions(task, self.root, allow=self._may_attach)
         task_text = _fit_task(task_text)
         for path in attached:
             self._say("Attach", self._short(Path(path)))
         rules = session.project_notes(self.root)
-        start = f"The current folder is {self.root} (paths start here) and the home folder is {Path.home()}. In the current folder: {ws.summarize_directory(self.root, 40)}\n" + (f"{rules}\n" if rules else "") + (f"Earlier talk:\n{earlier}" if earlier else "") + (f"{notes}\n" if notes else "") + ("Plan mode: only look. Change nothing; in answer, list the exact changes and commands you would make.\n" if self.mode == "plan" else "") + _tools_note(task_text) + f"Task: {task_text}"
+        # The day is given: without it "today" was taken from a date found in a file (seen 2027-01-01: a "researchedAt" of five weeks before).
+        start = f"{today_is()} The current folder is {self.root} (paths start here) and the home folder is {Path.home()}. In the current folder: {ws.summarize_directory(self.root, 40)}\n" + (f"{rules}\n" if rules else "") + (f"Earlier talk:\n{earlier}" if earlier else "") + (f"{notes}\n" if notes else "") + ("Plan mode: only look. Change nothing; in answer, list the exact changes and commands you would make.\n" if self.mode == "plan" else "") + _tools_note(task_text) + f"Task: {task_text}"
         start += self._at_hand(task, {str(Path(a)) for a in attached})
         start += self._names_found(task)
         if re.search(r"\b(whole|entire|full|all of my|everything on)\b.{0,30}\b(computer|mac|macbook|laptop|disk|drive)\b|what(?:'s| is) on my (?:computer|mac|macbook|laptop)", task, re.I):
@@ -1944,11 +2103,16 @@ class Agent:
                 break
             key = json.dumps(act, sort_keys=True) + str(len(self.changed)) + "/" + str(self.__dict__.get("_saves", 0))
             seen[key] = seen.get(key, 0) + 1
+            if seen[key] == 3:
+                # The third time it asks for the very same thing, the step is not taken again: it is told to answer
+                # from what it has. Seen 2027-01-01: one file read four times, then the job ended with no answer at all.
+                msgs += [{"role": "assistant", "content": reply}, {"role": "user", "content": "You have asked for exactly this three times, and its result is above: it will not change. Do not call this again. Use answer now: tell the user what you found out for their request, and say plainly what you could not find out."}]
+                continue
             if seen[key] > 3:
                 answer = "I kept repeating the same step, so I stopped."
-                found = [m["content"][8:].strip()[:300] for m in msgs if m["role"] == "user" and m["content"].startswith("Result:\n")]
+                found = _seen_so_far(msgs)
                 if found:  # what it had seen is not thrown away with the job
-                    answer += " Before that I had found:\n" + "\n".join("- " + line.replace("\n", " ") for line in found[-6:])
+                    answer += " Before that I had looked at:\n" + "\n".join("- " + line for line in found[-6:])
                 print("  " + ui.tone("warn", answer))
                 break
             try:
@@ -1976,6 +2140,8 @@ class Agent:
                     self.tainted = self.tainted or {"read": str(act.get("path")), "web": str(act.get("url"))}.get(name, f"the output of {name}")
                     self._sub(f"This held text written to give me orders ({', '.join(shielded['detections'])}). I treat it as data, and ask before I change or run anything more.", "warn")
                 result = shielded["output"]
+            if name in ("read", "search", "find", "run") and not result.startswith(("No file", "No folder", "Nothing found", "That failed", "The user said no")):
+                self.__dict__["_looked_here"] = self.__dict__.get("_looked_here", 0) + 1
             if seen[key] > 1:
                 result += "\nYou already did exactly this. Do something different, or answer."
             said = {k: v for k, v in act.items() if k != "content"} if name == "write" else act

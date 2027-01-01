@@ -146,7 +146,11 @@ def recall(prompt: str) -> str:
     lines = [f"- The user said to remember: {fact[:200]}" for fact in facts]
     for _, asked, answered, at, folder in dict((row[0], row) for row in rows).values():
         when = datetime.fromtimestamp(float(at)).strftime("%b %-d, %-I:%M %p")
-        lines.append(f"- {when}, in {folder}. " + " ".join(([f"User: {' '.join(asked.split())[:160]}"] if asked else []) + ([f"You: {' '.join(answered.split())[:260]}"] if answered else [])))
+        # A shortened answer says that it is shortened. Seen 2027-01-01: a list of eight cut after its sixth item was
+        # copied as the whole answer, or finished with two made-up items.
+        said = " ".join(answered.split())
+        said = said if len(said) <= 260 else said[:260].rsplit(" ", 1)[0] + " [this note stops here: the rest of that answer was not kept, so do not complete it from memory]"
+        lines.append(f"- {when}, in {folder}. " + " ".join(([f"User: {' '.join(asked.split())[:160]}"] if asked else []) + ([f"You: {said}"] if answered else [])))
     kept, used = [], 0
     for line in lines:
         if used + len(line) > NOTES:
