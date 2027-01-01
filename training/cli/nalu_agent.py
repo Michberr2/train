@@ -87,6 +87,7 @@ SYSTEM = (
     + "\nRules: To say what is on the computer, or in any large folder, use survey ONCE: it looks through every folder under it in one call and gives sizes and counts. Never go through folders one by one with list for that. Stay out of ~/Library unless the user names it: it holds other apps' private data. Use find when you know a file's name and search when you know words inside it. Read a file before you edit it. Use edit for small changes and write only for new files: after write you are asked for the file's whole text. "
     "To remove part of a file, edit it with an empty new. To remove a whole file or folder, use delete. "
     "After changing code, run it or its tests. If something fails, fix the cause and try again. "
+    "On a web site, never make up the address of an inner page: open the site's front page first and follow an address from its LINKS list. "
     "For the weather in a place or the time there, use place: it gives both, measured now. "
     "What you remember about the world is old and may be wrong. For anything that changes over time (newest, latest, most recent, who won, prices, news, weather) "
     "or that a named source says (Wikipedia, a site), use lookup first, open the best result with web if its summary is not enough, and answer only from what those say. "
@@ -1447,6 +1448,7 @@ class Agent:
     def do_web(self, a: dict[str, Any]) -> str:
         if not re.match(r"^https?://", str(a.get("url") or "")) and _SITE_RE.fullmatch(str(a.get("url") or "").strip().split("/")[0]):
             a = {**a, "url": "https://" + str(a["url"]).strip()}
+        a = {**a, "url": self._front_page_if_made_up(str(a.get("url") or ""))}
         self._say("Fetch", a["url"])
         # Opening a page only reads, so a link found on another page is followed without asking. Rules and the mode still apply.
         if not re.match(r"^https?://", a["url"]) or not self._allowed(f"web {a['url']}", "Fetch this page?", tool="Web", value=a["url"]):
@@ -1463,6 +1465,24 @@ class Agent:
         page = read_page(html, a["url"], str(getattr(self, "_said", "")))
         self.__dict__.setdefault("_web_read", []).append(clean(read_page(html, a["url"], size=400_000)))
         return clean(page)
+
+    def _front_page_if_made_up(self, url: str) -> str:
+        """An inner address that nobody gave (not in the request, not in anything read so far) on a site not read yet is a
+        guess, and guesses are mostly wrong: the site's front page is opened in its place, where the real addresses are."""
+        from urllib.parse import urlsplit
+
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            return url
+        if parts.scheme not in ("http", "https") or not parts.netloc or parts.path in ("", "/"):
+            return url
+        given = str(getattr(self, "_said", "")) + "\n" + "\n".join(self.__dict__.get("_web_read", []))
+        bare = url.split("#")[0].rstrip("/")
+        if bare in given or bare.split("://", 1)[1] in given or f"//{parts.netloc}/" in "\n".join(self.__dict__.get("_web_read", [])):
+            return url
+        self._sub(f"That address was not given by anyone, so the site's front page is opened first: {parts.netloc}", "muted")
+        return f"{parts.scheme}://{parts.netloc}/"
 
     def do_lookup(self, a: dict[str, Any]) -> str:
         """A web search: the top results with their addresses and summaries. Only the search words leave the computer."""

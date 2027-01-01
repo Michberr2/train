@@ -143,6 +143,28 @@ class Place(unittest.TestCase):
             self.assertTrue(a.wants_agent(q), q)
 
 
+class MadeUpAddress(unittest.TestCase):
+    def agent(self, said, pages=()):
+        import contextlib, io
+        one = a.Agent.__new__(a.Agent)
+        one.__dict__.update({"_web_read": list(pages), "_said": said})
+        one._sub = lambda *k, **kw: None
+        return one
+
+    def test_a_guessed_inner_address_becomes_the_front_page(self):
+        one = self.agent("first three mystery titles on books.example.com")
+        self.assertEqual(one._front_page_if_made_up("https://books.example.com/catalogue/mystery_1/index.html"), "https://books.example.com/")
+
+    def test_addresses_that_were_given_or_listed_are_opened_as_they_are(self):
+        url = "https://books.example.com/catalogue/mystery_3/index.html"
+        self.assertEqual(self.agent(f"summarize {url}")._front_page_if_made_up(url), url)
+        self.assertEqual(self.agent("x", [f"LINKS ON IT\n- Mystery -> {url}"])._front_page_if_made_up(url), url)
+        self.assertEqual(self.agent("what does books.example.com/about say")._front_page_if_made_up("https://books.example.com/about"), "https://books.example.com/about")
+        # once the site has been read, its other pages may be tried
+        self.assertEqual(self.agent("x", ["ADDRESS: https://books.example.com/\nLINKS ON IT\n- Home -> https://books.example.com/index.html"])._front_page_if_made_up("https://books.example.com/page-2.html"), "https://books.example.com/page-2.html")
+        self.assertEqual(self.agent("x")._front_page_if_made_up("https://books.example.com/"), "https://books.example.com/")
+
+
 class SiteNames(unittest.TestCase):
     def test_sites_are_told_from_files_and_mail(self):
         for yes in ("books.toscrape.com", "see https://example.org/a?b=1", "www.va.gov"):
