@@ -1178,6 +1178,26 @@ class Agent:
                 out.append(f"A search made just now for `{name}` in this folder found every place it is written" + (" (the first 14)" if len(lines) >= 14 else "") + ":\n" + clean("\n".join(lines)))
         return ("\n".join(out) + "\nThese lines are exact: answer where a name is defined or used from them, and read a file only for what they do not show.\n") if out else ""
 
+    def _counted(self, p: Path) -> str:
+        """What a Python file holds, counted by the parser: a model shown part of a file cannot count the whole, and
+        one shown the whole miscounts (seen 2026-12-31: asked how many tests a file had, it gave its number of lines)."""
+        if p.suffix != ".py":
+            return ""
+        try:
+            if p.stat().st_size > 600_000:
+                return ""
+            tree = ast.parse(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError, SyntaxError, RecursionError):
+            return ""
+        defs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        classes = [n.name for n in ast.walk(tree) if isinstance(n, ast.ClassDef)]
+        tests = sum(n.name.startswith("test") for n in defs)
+        if not defs and not classes:
+            return ""
+        return (f"(counted over the whole file, exactly: {len(defs)} function{'s' if len(defs) != 1 else ''} and methods"
+                + (f", of which {tests} are tests (named test...)" if tests else "")
+                + (f"; {len(classes)} class{'es' if len(classes) != 1 else ''}: {', '.join(classes[:12])}" if classes else "") + ")\n")
+
     def do_read(self, a: dict[str, Any]) -> str:
         p, why = self._path(a["path"])
         if p is None:
@@ -1195,7 +1215,7 @@ class Agent:
             last += 1
         self._say("Read", self._short(p), f"lines {lo} to {last} of {r['totalLines']}")
         self.emit("file", path=str(p), first=lo, last=last, read=True)
-        return clean(body) + (f"(the file has {r['totalLines']} lines in all; lines {last + 1} to {r['totalLines']} are not shown: read from {last + 1} only if you need them)" if last < r["totalLines"] else f"(end of file: it has {r['totalLines']} line{'' if r['totalLines'] == 1 else 's'} in all)")
+        return (self._counted(p) if lo == 1 else "") + clean(body) + (f"(the file has {r['totalLines']} lines in all; lines {last + 1} to {r['totalLines']} are not shown: read from {last + 1} only if you need them)" if last < r["totalLines"] else f"(end of file: it has {r['totalLines']} line{'' if r['totalLines'] == 1 else 's'} in all)")
 
     def do_search(self, a: dict[str, Any]) -> str:
         p, why = self._path(a["path"])

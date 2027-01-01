@@ -73,5 +73,21 @@ class Offers(unittest.TestCase):
         self.assertFalse(a._OFFER_RE.search("The function returns 3."))
 
 
+class Counted(unittest.TestCase):
+    def test_a_python_file_comes_with_its_exact_counts(self):
+        import tempfile
+        from pathlib import Path as P
+        with tempfile.TemporaryDirectory() as d:
+            f = P(d) / "test_x.py"
+            f.write_text("import unittest\nclass A(unittest.TestCase):\n    def test_one(self): pass\n    def test_two(self): pass\n    def helper(self): pass\n")
+            one = a.Agent.__new__(a.Agent)
+            said = one._counted(f)
+            self.assertIn("3 functions", said)
+            self.assertIn("2 are tests", said)
+            self.assertIn("1 class: A", said)
+            (P(d) / "notes.txt").write_text("x")
+            self.assertEqual(one._counted(P(d) / "notes.txt"), "")
+
+
 if __name__ == "__main__":
     unittest.main()
