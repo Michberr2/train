@@ -136,6 +136,47 @@ class Counted(unittest.TestCase):
                 past = bot.do_read({"tool": "read", "path": "src/app.mjs", "from": 1000})
             self.assertIn("has only 1 lines", past)
 
+    def test_the_ways_to_run_a_project_are_given_ahead(self):
+        from pathlib import Path as P
+        with tempfile.TemporaryDirectory() as d:
+            root = P(d).resolve()
+            self.assertEqual(a.entry_points(root), "")
+            (root / "package.json").write_text('{"scripts": {"dashboard": "node src/dashboard/server.mjs", "test": "node --test"}}')
+            (root / "Makefile").write_text("build: deps\n\tcc x.c\nVAR := 1\nclean:\n\trm x\n")
+            (root / "scripts").mkdir()
+            (root / "scripts" / "install-iphone.sh").write_text("#!/bin/sh\n")
+            (root / "Open Dashboard.command").write_text("#!/bin/sh\n")
+            said = a.entry_points(root)
+            for want in ("npm run dashboard  ->  node src/dashboard/server.mjs", "make build, make clean", "scripts/install-iphone.sh", "Open Dashboard.command"):
+                self.assertIn(want, said)
+            self.assertNotIn("make VAR", said)
+            heard = []
+            def think(url, msgs, **kw):
+                heard.append(msgs[1]["content"])
+                return {"reply": '{"tool": "answer", "text": "npm run dashboard"}'}
+            for task, given in (("how do I start the dashboard?", True), ("what does add return?", False)):
+                bot = a.Agent(root, yes=True, ask=lambda q: "n", think=think, connect=lambda: {"url": "", "role": "micro"}, backup_dir=root / "bk")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    bot.run(task)
+                self.assertEqual("npm run dashboard  ->" in heard[-1], given, task)
+
+    def test_a_read_that_overlaps_the_last_one_goes_on_from_its_end(self):
+        from pathlib import Path as P
+        with tempfile.TemporaryDirectory() as d:
+            root = P(d).resolve()
+            (root / "long.txt").write_text("".join(f"row {n} " + "x" * 60 + "\n" for n in range(1, 401)))
+            bot = a.Agent(root, yes=True, ask=lambda q: "y")
+            bot.__dict__["_read_shown"] = 1500
+            with contextlib.redirect_stdout(io.StringIO()):
+                first = bot.do_read({"tool": "read", "path": "long.txt", "from": 1})
+                last = bot.__dict__["_shown_upto"][str(root / "long.txt")][1]
+                again = bot.do_read({"tool": "read", "path": "long.txt", "from": last - 3})
+                back = bot.do_read({"tool": "read", "path": "long.txt", "from": 1})
+            self.assertIn(f"row {last} ", first)
+            self.assertNotIn(f"row {last} ", again)  # nothing is shown twice
+            self.assertIn(f"row {last + 1} ", again)
+            self.assertIn("row 1 ", back)  # going back to an earlier line is still a fresh read
+
     def test_the_model_is_told_the_day(self):
         import datetime
         day = datetime.datetime.now().strftime("%B %-d, %Y")

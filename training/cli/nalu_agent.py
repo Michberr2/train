@@ -478,6 +478,39 @@ _WORLD_RE = re.compile(
 
 # "how do I install it on my phone?" in a project whose scripts folder holds the installer: chat offered a general walk-through.
 _DO_IT_RE = re.compile(r"(?i)\b(?:install|run|start|build|deploy|test|launch|set up|configure|update|use)\s+(?:it|this|that)\b")
+_STARTS_RE = re.compile(r"(?i)\b(?:start|run|install|build|deploy|launch|set up|test)\b")
+
+
+def entry_points(root: Path) -> str:
+    """The ways this project says it is started, built and tested: the scripts of package.json, the targets of a Makefile
+    and the scripts that can be opened or run. Given ahead for a question about running it, so they are not searched for
+    file by file. Seen 2027-01-01: asked how to start the dashboard, the small model read the server's source three times
+    and never opened package.json, where the answer is one line."""
+    lines: list[str] = []
+    try:
+        pkg = json.loads((root / "package.json").read_text(encoding="utf-8", errors="replace"))
+        for name, cmd in list((pkg.get("scripts") or {}).items())[:14]:
+            lines.append(f"npm run {name}  ->  {str(cmd)[:70]}")
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        targets = re.findall(r"(?m)^([A-Za-z][\w.-]*):(?!=)", (root / "Makefile").read_text(encoding="utf-8", errors="replace"))
+        if targets:
+            lines.append("make " + ", make ".join(list(dict.fromkeys(targets))[:12]))
+    except OSError:
+        pass
+    try:
+        scripts = sorted(p for d in (root, root / "scripts", root / "bin") if d.is_dir() for p in d.iterdir()
+                         if p.is_file() and (p.suffix in (".sh", ".command") or (d != root and os.access(p, os.X_OK))))
+        for p in scripts[:14]:
+            lines.append(str(p.relative_to(root)))
+    except OSError:
+        pass
+    if not lines:
+        return ""
+    return "How this project is started, built and tested, as its own files say (read a script before explaining it):\n" + clean("\n".join(lines))[:900] + "\n"
+
+
 _HOW_RE = re.compile(r"(?i)\s*(?:and |so |ok,? |okay,? |hey,? )?(?:how (?:do|can|would|should|could|does) (?:i|we|you|one|someone|it)\b|how to\b|what(?:'s| is| are) the (?:command|way|steps?)\b|what do i (?:need|have) to\b|is there a way to\b|what (?:\w+ ){0,3}does\b|which (?:\w+ ){0,3}does\b)")
 _DO_NOW_RE = re.compile(r"(?i)\b(?:do it|go ahead|(?:and|then) (?:do|run|install|start|build|deploy) (?:it|that|this)|for me)\b")
 _CHECKS_RE = re.compile(r"(?:cd\s+\S+$|python[\d.]*\s+-m\s+(?:pytest|unittest)\b|pytest\b|npm\s+(?:run\s+)?test\b|npx\s+(?:jest|vitest|tsc)\b|node\s+--test\b|cargo\s+(?:test|check)\b|go\s+(?:test|vet)\b|swift\s+test\b|tsc\b|ruff\b|mypy\b|python[\d.]*\s+[\w./-]*test[\w./-]*\.py\b)")
@@ -1330,6 +1363,11 @@ class Agent:
         if p.is_dir():  # asked to read a folder, it is given what the folder holds: "not there" was untrue and led nowhere
             return self.do_list({"tool": "list", "path": a["path"]})
         lo = max(1, int(a.get("from") or 1))
+        # A read that starts inside the piece shown just before goes on from that piece's end. Seen 2027-01-01: lines 110
+        # to 132, then 130 to 160, 145 to 183, 155 to 191: twenty steps to cross one file, ten new lines at a time.
+        was = self.__dict__.setdefault("_shown_upto", {}).get(str(p))
+        if was and was[0] < lo <= was[1] < was[2]:
+            lo = was[1] + 1
         r = tools.read_workspace_file(str(p), lo, lo + 199)
         if not r["ok"]:
             self._say("Read", a["path"], "not there", "warn")
@@ -1344,6 +1382,7 @@ class Agent:
             body += ln[:SHOWN] + "\n"
             last += 1
         self._say("Read", self._short(p), f"lines {lo} to {last} of {r['totalLines']}")
+        self.__dict__["_shown_upto"][str(p)] = (lo, last, int(r["totalLines"] or 0))
         self.emit("file", path=str(p), first=lo, last=last, read=True)
         return (self._counted(p) if lo == 1 else "") + clean(body) + (f"(the file has {r['totalLines']} lines in all; lines {last + 1} to {r['totalLines']} are not shown: read from {last + 1} only if you need them)" if last < r["totalLines"] else f"(end of file: it has {r['totalLines']} line{'' if r['totalLines'] == 1 else 's'} in all)")
 
@@ -1658,6 +1697,10 @@ class Agent:
             self.failing.pop(about, None)
         elif _CHECK_RE.search(cmd) and proc.returncode != 127 and not _NO_TOOL_RE.search(out):
             self.failing[about] = f"`{cmd[:120]}` ended with exit code {proc.returncode}"
+        if good and re.search(r"\bgit\s+(?:log|show)\b.*--(?:stat|numstat|shortstat)\b", cmd) and " create mode " not in out and "--summary" not in cmd:
+            # Counts alone were read as "a new file with 26 lines" for 26 lines added to an old one (seen 2027-01-01).
+            note += ("(These are counts of changed lines only. They do not say a file is new, and they do not show what was changed: "
+                     "for that, run git show on the commit, or git show --stat --summary to see which files were created.)\n")
         return f"{note}Exit code {proc.returncode}.\n{out or '(no output)'}" + self._same_failure(cmd, good, out) + ("" if good else self._name_defined_elsewhere(out))
 
     def _name_defined_elsewhere(self, out: str) -> str:
@@ -1958,6 +2001,8 @@ class Agent:
         start = f"{today_is()} The current folder is {self.root} (paths start here) and the home folder is {Path.home()}. In the current folder: {ws.summarize_directory(self.root, 40)}\n" + (f"{rules}\n" if rules else "") + (f"Earlier talk:\n{earlier}" if earlier else "") + (f"{notes}\n" if notes else "") + ("Plan mode: only look. Change nothing; in answer, list the exact changes and commands you would make.\n" if self.mode == "plan" else "") + _tools_note(task_text) + f"Task: {task_text}"
         start += self._at_hand(task, {str(Path(a)) for a in attached})
         start += self._names_found(task)
+        if _STARTS_RE.search(task):
+            start += entry_points(self.root)
         if re.search(r"\b(whole|entire|full|all of my|everything on)\b.{0,30}\b(computer|mac|macbook|laptop|disk|drive)\b|what(?:'s| is) on my (?:computer|mac|macbook|laptop)", task, re.I):
             # Asked about the whole computer: it is looked over once, here, and not folder by folder for twenty steps.
             start += "A survey of the user's home folder, made just now. Answer from it:\n" + self.do_survey({"path": "~"}) + "\n"
