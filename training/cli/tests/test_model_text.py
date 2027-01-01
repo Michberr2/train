@@ -65,5 +65,13 @@ class NameDefinedElsewhere(unittest.TestCase):
             self.assertEqual(one._name_defined_elsewhere("AssertionError: 2 != 1"), "")
 
 
+class Offers(unittest.TestCase):
+    def test_an_offered_look_is_caught_and_an_offered_change_is_not(self):
+        self.assertTrue(a._OFFER_RE.search("To see the exact files changed in each commit, I can run git show --name-only for any of them."))
+        self.assertTrue(a._OFFER_RE.search("Would you like me to check the other files?"))
+        self.assertFalse(a._OFFER_RE.search("I can delete the old file if you want."))
+        self.assertFalse(a._OFFER_RE.search("The function returns 3."))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -397,6 +397,10 @@ def search_results(html: str, limit: int = 6) -> list[tuple[str, str, str]]:
 _SITE_RE = re.compile(r"https?://\S+|(?<![@\w.-])(?:[a-z0-9-]+\.)+(?:com|org|net|io|ai|dev|gov|edu|app|info|co|uk|de|fr|us|ca|au)\b(?!@)", re.I)
 
 
+# An answer that offers a look it could take itself. Offers to change, write or delete are left alone: those wait for a yes.
+_OFFER_RE = re.compile(r"(?i)\b(?:I can|I could|let me know if you(?:'d| would) like me to|would you like me to|if you(?:'d| would) like,? I can)\s+(?:also\s+)?(?:run|check|look|show|list|read|search|find|inspect|open)\b[^.\n]{0,120}")
+
+
 def wants_agent(prompt: str) -> bool:
     """True when the request is about files or commands here, so it needs hands and not only words."""
     p = (prompt or "").strip()
@@ -1884,6 +1888,17 @@ class Agent:
                 elif unread:
                     act = {**act, "text": str(act["text"]).strip() + "\n\nCheck by Nalu: this was not confirmed from the pages read, so do not rely on it."}
                     site_unconfirmed = True
+                offered = _OFFER_RE.search(str(act["text"]))
+                if offered and not told.__contains__("offer") and step < MAX_STEPS - 2:
+                    # It offers a look it could take itself ("I can run git show for any of them"): it takes it, once.
+                    told.add("offer")
+                    msgs += [{"role": "assistant", "content": reply}, {"role": "user", "content": f"Do not offer it (\"{offered.group(0)[:80]}\"): do it now with your tools, for every item, then give the complete answer. Offer only what changes or deletes something."}]
+                    continue
+                if "files" not in told and step < MAX_STEPS - 2 and re.search(r"(?i)\b(?:which|what|list(?: the)?|name the)\s+files?\b", task) and not _FILE_RE.search(str(act["text"])) and len(str(act["text"])) > 90:  # a short "none" or "could not tell" is an answer
+                    # Asked which files, it answered without naming one (seen: commits listed, their files not).
+                    told.add("files")
+                    msgs += [{"role": "assistant", "content": reply}, {"role": "user", "content": "The question asks which FILES, and your answer names no file. Find the file names with your tools (for commits: git log --name-only, with the number asked for) and answer with the list of files."}]
+                    continue
                 unproven = self._unproven(str(act["text"]))
                 if unproven and claims_pushed < 2:  # it says it did what no tool call did: it gets two chances to do it or say so
                     claims_pushed += 1
