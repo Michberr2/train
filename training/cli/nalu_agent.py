@@ -196,6 +196,7 @@ def named_folder(prompt: str, here: Path | None = None) -> Path:
     return found[0] if len(found) == 1 else here
 
 
+READ_SHOWN = 6000  # characters of a file one read gives: about 150 lines, so a 200-line file is two steps and not seven
 WEB_SHOWN = 6000  # characters of one fetched page the model gets to see
 _NEVER_SHOWN = frozenset({"script", "style", "noscript", "svg", "template"})
 _PAGE_FURNITURE = frozenset({"script", "style", "noscript", "svg", "template", "nav", "header", "footer", "aside", "form", "button", "select"})
@@ -1129,19 +1130,19 @@ class Agent:
         if p is None:
             return why
         lo = max(1, int(a.get("from") or 1))
-        r = tools.read_workspace_file(str(p), lo, lo + 119)
+        r = tools.read_workspace_file(str(p), lo, lo + 199)
         if not r["ok"]:
             self._say("Read", a["path"], "not there", "warn")
             return f"No file at {a['path']}. In that folder: {ws.summarize_directory(p.parent, 40)}"
         body, last = "", lo - 1
         for ln in r["content"].splitlines():
-            if len(body) + len(ln) > SHOWN and body:
+            if len(body) + len(ln) > READ_SHOWN and body:
                 break
             body += ln[:SHOWN] + "\n"
             last += 1
         self._say("Read", self._short(p), f"lines {lo} to {last} of {r['totalLines']}")
         self.emit("file", path=str(p), first=lo, last=last, read=True)
-        return clean(body) + (f"(lines {last + 1} to {r['totalLines']} not shown; read from {last + 1})" if last < r["totalLines"] else f"(end of file: it has {r['totalLines']} line{'' if r['totalLines'] == 1 else 's'} in all)")
+        return clean(body) + (f"(the file has {r['totalLines']} lines in all; lines {last + 1} to {r['totalLines']} are not shown: read from {last + 1} only if you need them)" if last < r["totalLines"] else f"(end of file: it has {r['totalLines']} line{'' if r['totalLines'] == 1 else 's'} in all)")
 
     def do_search(self, a: dict[str, Any]) -> str:
         p, why = self._path(a["path"])
@@ -1161,7 +1162,21 @@ class Agent:
             inside = self._inside(str(a["name"]), p)  # the name of a function or a word is not the name of a file
             return f"No file with {a['name']!r} in its name under {self._short(p)}. " + (inside or "Try a shorter part of the name, or search for words inside files.")
         lead = "" if p == self.root else self._short(p).rstrip("/") + "/"
-        return _clip("\n".join(lead + h for h in hits))
+
+        def sized(hit: str) -> str:
+            # Each file with its length, so nothing has to be read only to count its lines or to find the largest.
+            try:
+                f = p / hit
+                if f.is_file() and f.stat().st_size <= 2_000_000:
+                    with f.open("rb") as handle:
+                        data = handle.read()
+                    if b"\0" not in data[:2000]:
+                        return f"{lead}{hit}  ({data.count(b'\n') + (bool(data) and not data.endswith(b'\n'))} lines)"
+            except OSError:
+                pass
+            return lead + hit
+
+        return _clip("\n".join(sized(h) for h in hits), 5000) + ("\nThe line counts are exact: do not read a file only to count or compare its length." if len(hits) > 1 else "")
 
     def _inside(self, word: str, p: Path) -> str:
         """Where a word that names no file is written inside files: what the search tool would have shown."""
