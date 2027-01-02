@@ -26,7 +26,7 @@ import time
 from typing import Any, Callable, Iterable
 
 HOME_DIR = Path(os.environ.get("NALU_HOME") or Path.home() / ".nalu")
-NOTE_NAMES = ("NALU.md", "AGENTS.md", "CLAUDE.md")
+NOTE_NAMES = ("NALU.md", "AGENTS.md", "CLAUDE.md", "GROK.md", ".cursorrules")
 NOTES_LIMIT = 3600  # characters of project notes the model gets, of a 16k token window
 MENTION_LIMIT = 6000  # characters of one @file
 MENTIONS_LIMIT = 14000  # of all of them together
@@ -34,11 +34,20 @@ KEPT_SESSIONS = 60
 
 _SKIP = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".next", "target", ".cache", ".idea", ".mypy_cache", ".pytest_cache", "DerivedData", "Pods"}
 _MENTION_RE = re.compile(r"""(?<![\w@])@(?:"([^"\n]+)"|((?:~|\.{1,2})?/?[\w.+-][\w.+/-]*))""")
-_SECRET_RE = re.compile(r"(^|/)(\.env[^/]*|[^/]*(secret|credential|token|api[-_]?key)[^/]*|id_[a-z0-9]+|[^/]+\.(pem|p8|p12|key))$", re.I)
+_SECRET_RE = re.compile(
+    r"(^|/)(\.env[^/]*|[^/]*(secret|credential|token|api[-_]?key)[^/]*|id_[a-z0-9]+|[^/]+\.(pem|p8|p12|key)|"
+    r"cli\.json|chat_memory_line\.json|phone_bridge_secret|local_api_key|\.netrc|\.npmrc|\.pypirc|kaggle\.json)$"
+    r"|/\.(?:kube/config|docker/config\.json|ssh/config|aws/(?:config|credentials))$",
+    re.I,
+)
 
 
 def _private_dir(p: Path) -> Path:
     p.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(p, 0o700)
+    except OSError:
+        pass
     return p
 
 
@@ -233,6 +242,8 @@ def expand_mentions(prompt: str, root: Path, *, allow: Callable[[Path], bool] | 
             continue
         if not exists or str(p) in attached:
             continue
+        if not p.is_relative_to(root):
+            continue
         if allow is not None and not allow(p):
             continue
         short = str(p.relative_to(root)) if p.is_relative_to(root) else str(p)
@@ -268,6 +279,106 @@ def expand_mentions(prompt: str, root: Path, *, allow: Callable[[Path], bool] | 
     if not blocks:
         return prompt, []
     return prompt + "\n\nThe user attached these with @. They are already read; do not read them again unless you need more of them:\n\n" + "\n\n".join(blocks), attached
+
+
+def _expand_file_block(p: Path, short: str, *, per_file: int, room: int) -> tuple[str, int]:
+    """Format one safe @file or @folder attachment block within the remaining character budget."""
+    if p.is_dir():
+        try:
+            names = sorted(c.name + ("/" if c.is_dir() else "") for c in p.iterdir() if c.name not in _SKIP)
+        except OSError:
+            return "", 0
+        body = "  ".join(names[:120]) + (f"  (and {len(names) - 120} more)" if len(names) > 120 else "")
+        block = f"Folder {short} holds:\n{body}"
+        return block, len(block)
+    if _SECRET_RE.search(str(p)):
+        block = f"File {short} may hold secrets, so it is not attached. Ask before opening it."
+        return block, len(block)
+    try:
+        data = p.read_bytes()[: per_file * 4]
+    except OSError:
+        return "", 0
+    if b"\x00" in data[:4000]:
+        block = f"File {short} is not text ({p.stat().st_size} bytes), so it is not attached."
+        return block, len(block)
+    text = data.decode("utf-8", errors="replace")
+    total = text.count("\n") + 1
+    cut = min(per_file, max(400, room))
+    if len(text) > cut:
+        text = text[:cut].rsplit("\n", 1)[0]
+        shown = text.count("\n") + 1
+        text += f"\n(lines {shown + 1} to {total} not shown; read from {shown + 1})"
+    return f"File {short} ({total} lines):\n{text}", len(text)
+
+
+def expand_at_file_mentions(
+    prompt: str,
+    cwd: Path,
+    extra_dirs: Iterable[Path | str] = (),
+    *,
+    max_file_chars: int = 3000,
+    max_total_chars: int = 7500,
+    allow: Callable[[Path], bool] | None = None,
+) -> tuple[str, list[str]]:
+    """Safely attach @path/to/file mentions confined strictly to cwd and extra_dirs, bounded for 4K/16K context."""
+    root = Path(cwd).expanduser().resolve()
+    allowed_roots: list[Path] = [root]
+    for d in extra_dirs:
+        if not str(d).strip():
+            continue
+        try:
+            dp = Path(d).expanduser().resolve()
+            if dp.is_dir() and dp not in allowed_roots:
+                allowed_roots.append(dp)
+        except OSError:
+            continue
+
+    attached: list[str] = []
+    blocks: list[str] = []
+    room = max(600, int(max_total_chars))
+    per_file = max(400, min(int(max_file_chars), room))
+
+    for m in _MENTION_RE.finditer(prompt or ""):
+        raw = (m.group(1) or m.group(2)).rstrip(".,:;!?)").replace("\\", "/")
+        if not raw:
+            continue
+        cand: Path | None = None
+        try:
+            raw_path = Path(raw).expanduser()
+            if raw_path.is_absolute():
+                resolved = raw_path.resolve()
+                if resolved.exists() and any(resolved.is_relative_to(ar) for ar in allowed_roots):
+                    cand = resolved
+            else:
+                for base in allowed_roots:
+                    resolved = (base / raw_path).resolve()
+                    if resolved.exists() and any(resolved.is_relative_to(ar) for ar in allowed_roots):
+                        cand = resolved
+                        break
+        except OSError:
+            continue
+        if cand is None or str(cand) in attached:
+            continue
+        if allow is not None and not allow(cand):
+            continue
+        short = str(cand.relative_to(root)) if cand.is_relative_to(root) else str(cand)
+        block, used = _expand_file_block(cand, short, per_file=per_file, room=room)
+        if not block:
+            continue
+        blocks.append(block)
+        attached.append(str(cand))
+        room -= used
+        if room <= 0:
+            break
+
+    if not blocks:
+        return prompt, []
+    return (
+        prompt
+        + "\n\nThe user attached these with @. They are already read; do not read them again unless you need more of them:\n\n"
+        + "\n\n".join(blocks),
+        attached,
+    )
 
 
 def mention_hits(prefix: str, root: Path, limit: int = 40) -> list[str]:
@@ -424,6 +535,10 @@ def _read_session(path: Path) -> dict[str, Any] | None:
         kind = r.get("kind")
         if kind in ("start", "folder"):
             info["folder"] = r.get("folder") or info["folder"]
+        elif kind == "title":
+            t = str(r.get("title") or "").strip()
+            if t:
+                info["title"] = t[:120]
         elif kind == "summary":
             info["history"] = [{"role": "user", "content": "Summary of our talk so far, for you to go on from."}, {"role": "assistant", "content": str(r.get("summary") or "")}]
         elif kind in ("chat", "job"):
@@ -476,20 +591,271 @@ def ago(at: float) -> str:
     return "just now"
 
 
+def _session_path(current_path: Path | str | Session) -> Path:
+    if isinstance(current_path, Session):
+        return current_path.path
+    return Path(current_path).expanduser()
+
+
+def fork_session(current_path: Path | str | Session, name: str | None = None) -> Path:
+    """Branch a saved session's history into a new independent session file (0600)."""
+    src = _session_path(current_path)
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", (name or "").strip()).strip("-")[:36]
+    stamp = f"{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(2)}"
+    new_id = f"{slug}-{stamp}" if slug else stamp
+    dest = sessions_dir() / f"{new_id}.jsonl"
+
+    rows: list[dict[str, Any]] = []
+    if src.is_file():
+        for ln in src.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not ln.strip():
+                continue
+            try:
+                rows.append(json.loads(ln))
+            except ValueError:
+                continue
+
+    if rows and rows[0].get("kind") == "start":
+        rows[0] = {**rows[0], "id": new_id, "forked_from": src.stem, "at": time.time()}
+    else:
+        folder = current_path.folder if isinstance(current_path, Session) else str(Path.cwd().resolve())
+        rows.insert(0, {"kind": "start", "id": new_id, "folder": folder, "forked_from": src.stem, "at": time.time()})
+
+    clean_title = " ".join((name or "").split()).strip()[:120]
+    if clean_title:
+        rows.append({"kind": "title", "at": time.time(), "title": clean_title})
+
+    payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n"
+    _write_private(dest, payload)
+    return dest
+
+
+def rename_session(current_path: Path | str | Session, title: str) -> str:
+    """Persist a new human-readable title for a session and return the cleaned title."""
+    clean_title = " ".join(str(title or "").split()).strip()[:120]
+    if not clean_title:
+        raise ValueError("Session title cannot be empty.")
+    target = _session_path(current_path)
+    _private_dir(target.parent)
+    new = not target.exists()
+    fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        if new:
+            folder = current_path.folder if isinstance(current_path, Session) else str(Path.cwd().resolve())
+            start = {"kind": "start", "id": target.stem, "folder": folder, "at": time.time()}
+            os.write(fd, (json.dumps(start, ensure_ascii=False) + "\n").encode("utf-8"))
+        rec = {"kind": "title", "at": time.time(), "title": clean_title}
+        os.write(fd, (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    if isinstance(current_path, Session):
+        current_path.title = clean_title
+    return clean_title
+
+
+def export_session(
+    history: list[dict[str, Any]],
+    out_path: Path | str,
+    *,
+    fmt: str = "auto",
+    meta: dict[str, Any] | None = None,
+) -> Path:
+    """Export conversation history to a clean Markdown or JSON transcript."""
+    target = Path(out_path).expanduser().resolve()
+    chosen = (fmt or "auto").strip().lower()
+    if chosen == "auto":
+        chosen = "json" if target.suffix.lower() == ".json" else "markdown"
+    if chosen not in ("json", "markdown", "md"):
+        raise ValueError(f"Unsupported export format {fmt!r}. Use 'auto', 'markdown', or 'json'.")
+
+    clean_msgs = [
+        {"role": str(m.get("role") or "user"), "content": str(m.get("content") or "")}
+        for m in history
+    ]
+    meta_dict = dict(meta or {})
+    if chosen == "json":
+        payload = {
+            "exportedAt": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "turns": sum(1 for m in clean_msgs if m["role"] == "user"),
+            "meta": meta_dict,
+            "messages": clean_msgs,
+        }
+        _write_private(target, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+        return target
+
+    title = str(meta_dict.get("title") or "Nalu Session Transcript").strip()
+    lines = [f"# {title}", ""]
+    lines.append(f"- Exported: {datetime.now().strftime('%Y-%m-%d %H:%M')}")
+    for key in ("id", "folder", "harness", "model"):
+        if meta_dict.get(key):
+            lines.append(f"- {key.capitalize()}: {meta_dict[key]}")
+    lines.extend(["", "---", ""])
+    for msg in clean_msgs:
+        role = msg["role"].lower()
+        heading = "You" if role == "user" else ("Nalu" if role == "assistant" else role.capitalize())
+        lines.append(f"## {heading}")
+        lines.append("")
+        lines.append(msg["content"].rstrip())
+        lines.extend(["", "---", ""])
+    _write_private(target, "\n".join(lines).rstrip() + "\n")
+    return target
+
+
+def _est_tokens(text: str) -> int:
+    return (len(text) + 3) // 4 if text else 0
+
+
+def context_breakdown(
+    history: list[dict[str, Any]],
+    *,
+    system_text: str = "",
+    memory_text: str = "",
+    max_ctx: int = 4096,
+) -> dict[str, Any]:
+    """Estimate token usage across instructions, memory, and conversation for /context."""
+    cap = max(256, int(max_ctx or 4096))
+    sys_tok = _est_tokens(system_text)
+    mem_tok = _est_tokens(memory_text)
+    user_tok = sum(_est_tokens(str(m.get("content") or "")) for m in history if m.get("role") == "user")
+    asst_tok = sum(_est_tokens(str(m.get("content") or "")) for m in history if m.get("role") != "user")
+    hist_tok = user_tok + asst_tok
+    used = sys_tok + mem_tok + hist_tok
+    free = max(0, cap - used)
+    pct = round(min(100.0, (used / cap) * 100.0), 1)
+    compacted = bool(
+        len(history) >= 2
+        and str(history[0].get("content") or "").strip() == SUMMARY_PREFIX
+        and history[1].get("role") == "assistant"
+    )
+    status = "tight" if pct >= 85.0 else ("warm" if pct >= 70.0 else "ok")
+    return {
+        "system_tokens": sys_tok,
+        "memory_tokens": mem_tok,
+        "user_tokens": user_tok,
+        "assistant_tokens": asst_tok,
+        "history_tokens": hist_tok,
+        "used_tokens": used,
+        "free_tokens": free,
+        "max_ctx": cap,
+        "pct_used": pct,
+        "turns": sum(1 for m in history if m.get("role") == "user"),
+        "messages": len(history),
+        "compacted": compacted,
+        "status": status,
+    }
+
+
+def render_context_bar(info: dict[str, Any], *, width: int = 32) -> str:
+    """Render a visual context-window bar and plain-English token breakdown for /context."""
+    w = max(12, min(60, int(width)))
+    pct = max(0.0, min(100.0, float(info.get("pct_used") or 0.0)))
+    filled = round((pct / 100.0) * w)
+    bar = "█" * filled + "░" * (w - filled)
+    used = int(info.get("used_tokens") or 0)
+    cap = int(info.get("max_ctx") or 4096)
+    free = int(info.get("free_tokens") or max(0, cap - used))
+    turns = int(info.get("turns") or 0)
+    lines = [
+        f"Context window: [{bar}] {pct:.1f}% ({used:,} / {cap:,} est. tokens)",
+        f"  Instructions:  {int(info.get('system_tokens') or 0):,} tokens",
+        f"  Memory:        {int(info.get('memory_tokens') or 0):,} tokens",
+        f"  Conversation:  {int(info.get('history_tokens') or 0):,} tokens ({turns} turn{'' if turns == 1 else 's'})",
+        f"  Free room:     {free:,} tokens",
+    ]
+    if info.get("compacted"):
+        lines.append("  History starts from a compacted summary.")
+    if pct >= 80.0:
+        lines.append("  Tip: Run `/compact` to free room while keeping key facts and files.")
+    return "\n".join(lines)
+
+
 # --- /compact -------------------------------------------------------------------------------------
 
+SUMMARY_PREFIX = "Summary of our talk so far, for you to go on from."
+
 COMPACT_ASK = (
-    "Summarise this talk so that you can carry on from the summary alone. Keep: what the user wants, what was decided, "
-    "which files were read or changed and how, commands that were run and what they showed, and what is still to do. "
-    "Use short plain lines. Leave out greetings and anything already finished and not needed again."
+    "Compress this conversation into a dense, high-fidelity handoff summary so you can continue accurately from the summary alone. "
+    "Organise into these short sections (omit a section only if completely empty):\n"
+    "1. User Goal & Perspective: the user's real objective, priorities, and framing.\n"
+    "2. Remembered Constraints, Preferences & Exact Facts: EVERY concrete codename, proper name, port, budget/dollar amount, "
+    "exact number, version, URL, date, style/formatting preference, and constraint mentioned (keep exact numbers and names verbatim).\n"
+    "3. Decisions Made: concrete choices agreed on and why.\n"
+    "4. Files Read/Edited & Commands/Test Results: exact file paths, what changed, commands run, and pass/fail results.\n"
+    "5. Open Next Steps: unfinished asks or pending follow-ups.\n"
+    "Drop greetings, filler, and superseded drafts, but NEVER drop concrete numbers, identifiers, preferences, or filenames."
 )
+
+COMPACT_MERGE_NOTE = (
+    "REPEATED COMPACTION — MERGE REQUIRED: The conversation below starts with a PRIOR SUMMARY. "
+    "Preserve and MERGE all still-valid facts, exact numbers, codenames, ports, budgets, preferences, decisions, and filenames "
+    "from the prior summary together with the newer turns below. Never drop earlier concrete facts unless explicitly superseded."
+)
+
+_ANCHOR_SECRET_RE = re.compile(
+    r"(?i)(?:sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{12,}|AIza[a-z0-9_-]{12,}|AKIA[A-Z0-9]{12,}|"
+    r"password|secret|api[-_]?key|bearer|private\s+key)"
+)
+_ANCHOR_FILE_RE = re.compile(r"\b[\w./-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|json|toml|ya?ml|md|sh|sql|go|rs|swift|html|css)\b")
+_ANCHOR_MONEY_RE = re.compile(r"\$\d[\d,]*(?:\.\d+)?[kKmMbB]?\b")
+_ANCHOR_PORT_RE = re.compile(r"(?i)\bport\s*[:#]?\s*(\d{2,5})\b|\b(?:localhost|127\.0\.0\.1):(\d{2,5})\b")
+_ANCHOR_NAME_RE = re.compile(r"\b([A-Z][a-z0-9]+(?:\s+[A-Z][a-z0-9]+){1,2})\b")
+_ANCHOR_SKIP_NAMES = frozenset({
+    "User Goal", "Decisions Made", "Open Next", "Open Next Steps", "Files Read", "Remembered Constraints",
+    "Summary of", "Project Notes", "Next Steps", "Test Results", "Exact Facts", "Newer Turns", "Prior Summary",
+})
+_ANCHOR_LEAD_STOP = frozenset({
+    "a", "an", "the", "also", "and", "at", "by", "check", "checked", "deploy", "draft", "edit", "edited",
+    "fix", "fixed", "for", "from", "got", "great", "here", "in", "keep", "launch", "launching", "my",
+    "next", "noted", "now", "on", "open", "our", "please", "review", "run", "see", "that", "this", "to",
+    "update", "updated", "use", "using", "we", "will", "with", "yes",
+})
+
+
+def _extract_compact_anchors(text: str, limit: int = 16) -> list[str]:
+    """Deterministically pull safe verbatim facts (files, budgets, ports, codenames) to cue compact() against loss."""
+    anchors: list[str] = []
+    seen_low: set[str] = set()
+
+    def _add(tok: str) -> None:
+        tok = tok.strip(".,:;()[]\"'`")
+        if not tok or len(tok) > 40 or _ANCHOR_SECRET_RE.search(tok):
+            return
+        low = tok.lower()
+        if low in seen_low:
+            return
+        seen_low.add(low)
+        anchors.append(tok)
+
+    for line in text.splitlines():
+        if _ANCHOR_SECRET_RE.search(line):
+            continue
+        for m in _ANCHOR_FILE_RE.findall(line):
+            _add(m)
+        for m in _ANCHOR_MONEY_RE.findall(line):
+            _add(m)
+        for g1, g2 in _ANCHOR_PORT_RE.findall(line):
+            port = g1 or g2
+            if port:
+                _add(f"port {port}")
+        for m in _ANCHOR_NAME_RE.findall(line):
+            words = m.split()
+            while words and words[0].lower() in _ANCHOR_LEAD_STOP:
+                words.pop(0)
+            cand = " ".join(words)
+            if len(words) >= 2 and cand not in _ANCHOR_SKIP_NAMES:
+                _add(cand)
+        if len(anchors) >= limit:
+            break
+    return anchors[:limit]
 
 
 def hooks() -> dict[str, str]:
     """Your own commands that Nalu runs by itself, from ~/.nalu/hooks.json. Only that file counts: a project folder
-    cannot add one, so opening someone else's project never runs their commands. Known: after_edit."""
+    cannot add one, so opening someone else's project never runs their commands. Known: pre_edit, post_edit, after_edit, pre_run, post_run."""
+    override = os.environ.get("NALU_HOOKS_FILE", "").strip()
+    path = Path(override).expanduser() if override else (HOME_DIR / "hooks.json")
     try:
-        data = json.loads((HOME_DIR / "hooks.json").read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return {k: v.strip() for k, v in data.items() if isinstance(k, str) and isinstance(v, str) and v.strip()} if isinstance(data, dict) else {}
@@ -502,7 +868,21 @@ def run_hook(name: str, root: Path, *, file: Path | None = None, timeout: float 
         return None
     env = {**os.environ, "NALU_FOLDER": str(root), "FILE": str(file or "")}
     try:
-        done = subprocess.run(["/bin/sh", "-c", command], cwd=str(root), env=env, capture_output=True, text=True, timeout=timeout)
+        import nalu_agent_tools as agent_tools
+        argv = agent_tools.shell_argv(command)
+    except Exception:
+        argv = [os.environ.get("COMSPEC", "cmd.exe"), "/c", command] if os.name == "nt" else ["/bin/sh", "-c", command]
+    try:
+        done = subprocess.run(
+            argv,
+            cwd=str(root),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
     except subprocess.TimeoutExpired:
         return 124, f"took longer than {timeout:.0f} seconds"
     except OSError as exc:
@@ -518,7 +898,24 @@ def history_size(history: list[dict[str, Any]]) -> int:
     return sum(len(str(m.get("content") or "")) for m in history)
 
 
-def compact(history: list[dict[str, Any]], ask: Callable[[str], str], *, keep_last: int = 2) -> str:
+def _missing_anchors(anchors: list[str], summary: str) -> list[str]:
+    """Return concrete anchors that did not appear in the draft summary."""
+    low = summary.lower()
+    missing: list[str] = []
+    for a in anchors:
+        probe = a[5:].strip().lower() if a.lower().startswith("port ") else a.lower()
+        if probe and probe not in low:
+            missing.append(a)
+    return missing
+
+
+def compact(
+    history: list[dict[str, Any]],
+    ask: Callable[[str], str],
+    *,
+    keep_last: int = 2,
+    focus: str = "",
+) -> str:
     """Replaces all but the last turns of `history` with a summary, in place. Returns the summary, or nothing when
     there was too little to shorten or the model gave none (then the history is left as it was)."""
     cut = len(history) - keep_last * 2
@@ -527,11 +924,54 @@ def compact(history: list[dict[str, Any]], ask: Callable[[str], str], *, keep_la
     if cut < 2:
         return ""
     old = history[:cut]
-    talk = "\n".join(f"{m.get('role')}: {str(m.get('content') or '')[:1500]}" for m in old)
-    summary = (ask(f"{COMPACT_ASK}\n\n{talk[-24000:]}") or "").strip()
+    has_prior = (
+        len(old) >= 2
+        and str(old[0].get("content") or "").strip() == SUMMARY_PREFIX
+        and old[1].get("role") == "assistant"
+    )
+    if has_prior and len(old) <= 2:
+        return ""
+    if has_prior:
+        prior_text = str(old[1].get("content") or "").strip()[:5000]
+        newer_turns = "\n".join(f"{m.get('role')}: {str(m.get('content') or '')[:3000]}" for m in old[2:])
+        raw_for_anchors = f"{prior_text}\n{newer_turns}"
+        body = f"PRIOR SUMMARY (merge & preserve every still-valid fact):\n{prior_text}\n\nNEWER TURNS TO MERGE:\n{newer_turns[-18000:]}"
+        head = f"{COMPACT_ASK}\n\n{COMPACT_MERGE_NOTE}"
+    else:
+        talk = "\n".join(f"{m.get('role')}: {str(m.get('content') or '')[:3000]}" for m in old)
+        raw_for_anchors = talk
+        body = talk[-24000:]
+        head = COMPACT_ASK
+    focus_clean = " ".join(str(focus or "").split()).strip()[:400]
+    focus_hint = (
+        f"\n\nSPECIAL FOCUS REQUESTED BY USER: Keep full concrete detail about: {focus_clean}"
+        if focus_clean
+        else ""
+    )
+    anchors = _extract_compact_anchors(raw_for_anchors)
+    anchor_hint = (
+        "\n\nConcrete facts/identifiers spotted (keep every relevant one verbatim): " + ", ".join(anchors)
+        if anchors
+        else ""
+    )
+    summary = (ask(f"{head}{focus_hint}{anchor_hint}\n\n{body}") or "").strip()
     if len(summary) < 20:
         return ""
-    history[:cut] = [{"role": "user", "content": "Summary of our talk so far, for you to go on from."}, {"role": "assistant", "content": summary}]
+    if anchors:
+        missing = _missing_anchors(anchors, summary)
+        if missing:
+            retry_prompt = (
+                f"{COMPACT_ASK}{focus_hint}\n\n"
+                "Your draft summary dropped these exact facts from the conversation: "
+                + ", ".join(missing)
+                + ".\nRewrite the concise summary so EVERY still-relevant item above is included verbatim, "
+                "without inventing anything not in the source.\n\n"
+                f"Draft summary:\n{summary}\n\nSource conversation:\n{body[:16000]}"
+            )
+            retry = (ask(retry_prompt) or "").strip()
+            if len(retry) >= 20 and len(_missing_anchors(anchors, retry)) <= len(missing):
+                summary = retry
+    history[:cut] = [{"role": "user", "content": SUMMARY_PREFIX}, {"role": "assistant", "content": summary}]
     return summary
 
 
@@ -605,7 +1045,14 @@ def diff_since(mark: int, backup_dir: Path) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     for path, rec in first.items():
         old = ""
-        if rec.get("existed") and rec.get("backupPath"):
+        if rec.get("action") == "trash" and rec.get("trashPath"):
+            try:
+                tp = Path(rec["trashPath"])
+                if tp.is_file() and tp.stat().st_size <= 500_000:
+                    old = tp.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                old = ""
+        elif rec.get("existed") and rec.get("backupPath"):
             try:
                 old = Path(rec["backupPath"]).read_text(encoding="utf-8", errors="replace")
             except OSError:

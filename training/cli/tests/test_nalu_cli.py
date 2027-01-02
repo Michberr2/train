@@ -748,7 +748,8 @@ class TestAgent(unittest.TestCase):
         from unittest import mock
 
         with tempfile.TemporaryDirectory() as d, mock.patch.object(a, "ACCESS_FILE", Path(d) / "n" / "access"):
-            self.assertTrue(a.full_access())
+            self.assertEqual(a.mode(), "edits")
+            self.assertFalse(a.full_access())
             a.access_command("ask")
             self.assertFalse(a.full_access())
             a.access_command("full")
@@ -847,13 +848,13 @@ class TestCLIEndToEnd(unittest.TestCase):
         cli = str(CLI_DIR / "nalu_cli.py")
 
         ver = subprocess.run([py, "-B", cli, "--version"], capture_output=True, text=True, check=True)
-        self.assertIn("3.0.0-local", ver.stdout)
+        self.assertIn("3.1.0-local", ver.stdout)
 
         empty_p = subprocess.run([py, "-B", cli, "-p", ""], capture_output=True, text=True)
         self.assertEqual(empty_p.returncode, 2)
 
         logo = subprocess.run([py, "-B", cli, "logo"], capture_output=True, text=True, check=True)
-        self.assertIn("Nalu CLI v3.0.0-local", logo.stdout)
+        self.assertIn("Nalu CLI v3.1.0-local", logo.stdout)
 
         contrast_ok = subprocess.run([py, "-B", cli, "design", "contrast", "#0F172A", "#FFFFFF", "--json"], capture_output=True, text=True, check=True)
         self.assertTrue(json.loads(contrast_ok.stdout)["wcagAAA_normal"])

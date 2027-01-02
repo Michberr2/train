@@ -79,16 +79,17 @@ class TestRules(unittest.TestCase):
     def test_modes_are_kept_and_cycle(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             file = Path(d) / "n" / "access"
-            self.assertEqual(perms.read_mode(file), "full")
+            self.assertEqual(perms.read_mode(file), "edits")
             seen = []
             for _ in perms.MODES:
                 perms.write_mode(file, perms.next_mode(perms.read_mode(file)))
                 seen.append(perms.read_mode(file))
             self.assertEqual(sorted(seen), sorted(perms.MODES))
+            self.assertEqual(os.stat(file).st_mode & 0o777, 0o600)
             self.assertIn("Plan only", perms.command("plan", file, Path(d)))
             self.assertIn("Mode: plan only", perms.command("", file, Path(d)))
             file.write_text("nonsense\n")
-            self.assertEqual(perms.read_mode(file), "full")
+            self.assertEqual(perms.read_mode(file), "edits")
 
     def test_security_tools_and_scope(self) -> None:
         for cmd in ("nmap -sV 127.0.0.1", "nmap 192.168.1.0/24", "sqlmap -u http://localhost:3000/a?id=1", "hydra -l a -P p.txt ssh://10.0.0.5",

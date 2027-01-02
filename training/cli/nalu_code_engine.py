@@ -56,33 +56,37 @@ def _ensure_private_dir(path: Path) -> None:
 
 
 def _write_private_exclusive(path: Path, text: str) -> None:
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    fd = os.open(str(path), flags, 0o600)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
+        fh = os.fdopen(fd, "w", encoding="utf-8", newline="")
     except Exception:
         try:
             os.close(fd)
         except OSError:
             pass
         raise
+    with fh:
+        fh.write(text)
 
 
 def _append_private(path: Path, line: str) -> None:
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    if hasattr(os, "fchmod"):
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
     try:
-        os.fchmod(fd, 0o600)
-    except OSError:
-        pass
-    try:
-        with os.fdopen(fd, "a", encoding="utf-8") as fh:
-            fh.write(line)
+        fh = os.fdopen(fd, "a", encoding="utf-8", newline="")
     except Exception:
         try:
             os.close(fd)
         except OSError:
             pass
         raise
+    with fh:
+        fh.write(line)
 
 
 def _atomic_write_text(target: Path, text: str, mode: int | None = None) -> None:
@@ -90,10 +94,21 @@ def _atomic_write_text(target: Path, text: str, mode: int | None = None) -> None
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".nalu_tmp", dir=str(target.parent))
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        try:
+            fh = os.fdopen(fd, "w", encoding="utf-8", newline="")
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        with fh:
             fh.write(text)
-        if mode is not None:
-            os.chmod(tmp_path, mode)
+        if mode is not None and os.name != "nt":
+            try:
+                os.chmod(tmp_path, mode)
+            except OSError:
+                pass
         os.replace(tmp_path, target)
     except Exception:
         try:
@@ -104,10 +119,13 @@ def _atomic_write_text(target: Path, text: str, mode: int | None = None) -> None
 
 
 def make_unified_diff(old_text: str, new_text: str, label: str) -> str:
+    old_norm = old_text.replace("\r\n", "\n")
+    new_norm = new_text.replace("\r\n", "\n")
+    a_text, b_text = (old_norm, new_norm) if old_norm != new_norm else (old_text, new_text)
     return "".join(
         difflib.unified_diff(
-            old_text.splitlines(keepends=True),
-            new_text.splitlines(keepends=True),
+            a_text.splitlines(keepends=True),
+            b_text.splitlines(keepends=True),
             fromfile=f"a/{label}",
             tofile=f"b/{label}",
             n=3,
@@ -149,7 +167,8 @@ def apply_transactional_edit(
     if existed:
         try:
             orig_mode = stat.S_IMODE(target.stat().st_mode)
-            old_text = target.read_text(encoding="utf-8")
+            with target.open("r", encoding="utf-8", newline="") as fh:
+                old_text = fh.read()
         except (OSError, UnicodeDecodeError) as exc:
             return {"ok": False, "error": f"Cannot read target as UTF-8 text: {exc}"}
     else:
@@ -159,14 +178,28 @@ def apply_transactional_edit(
     if expected_sha256 is not None and old_sha != expected_sha256:
         return {"ok": False, "error": f"File changed on disk since preview (TOCTOU guard triggered): {target.name}"}
 
+    crlf_count = old_text.count("\r\n")
+    lf_count = old_text.count("\n")
+    orig_crlf = existed and crlf_count > 0 and crlf_count >= (lf_count / 2)
+
     if full_content is not None:
-        new_text = full_content
+        if orig_crlf and "\r\n" not in full_content and "\n" in full_content:
+            new_text = full_content.replace("\n", "\r\n")
+        else:
+            new_text = full_content
     else:
         if not existed:
             return {"ok": False, "error": f"File not found for find/replace: {target}"}
         if not find_text or replace_text is None:
             return {"ok": False, "error": "Provide both find_text and replace_text, or full_content."}
-        occurrences = old_text.count(find_text)
+        eff_find = find_text
+        eff_replace = replace_text
+        occurrences = old_text.count(eff_find)
+        if occurrences == 0 and orig_crlf and "\r\n" not in eff_find and "\n" in eff_find:
+            cand_find = eff_find.replace("\n", "\r\n")
+            occurrences = old_text.count(cand_find)
+            if occurrences > 0:
+                eff_find = cand_find
         if occurrences == 0:
             return {"ok": False, "error": f"Target snippet not found in {target.name}"}
         if occurrences > 1 and not replace_all:
@@ -174,7 +207,9 @@ def apply_transactional_edit(
                 "ok": False,
                 "error": f"Target snippet matched {occurrences} times in {target.name}; pass --all or include more surrounding context.",
             }
-        new_text = old_text.replace(find_text, replace_text) if replace_all else old_text.replace(find_text, replace_text, 1)
+        if orig_crlf and "\r\n" not in eff_replace and "\n" in eff_replace:
+            eff_replace = eff_replace.replace("\n", "\r\n")
+        new_text = old_text.replace(eff_find, eff_replace) if replace_all else old_text.replace(eff_find, eff_replace, 1)
 
     diff = make_unified_diff(old_text, new_text, target.name)
     if dry_run or old_text == new_text:
@@ -218,8 +253,30 @@ def apply_transactional_edit(
     }
 
 
+def record_trash_delete(
+    target_path: str | Path,
+    trash_path: str | Path,
+    *,
+    backup_dir: Path = BACKUP_DIR,
+) -> dict[str, Any]:
+    """Record a file/folder moved to Trash in edit history so undo/rewind can restore it."""
+    target = Path(target_path).expanduser().resolve()
+    trashed = Path(trash_path).expanduser().resolve()
+    _ensure_private_dir(backup_dir)
+    rec = {
+        "utc": _utc_stamp(),
+        "action": "trash",
+        "path": str(target),
+        "trashPath": str(trashed),
+        "existed": True,
+        "backupPath": None,
+    }
+    _append_private(backup_dir / "history.jsonl", json.dumps(rec) + "\n")
+    return {"ok": True, "path": str(target), "trashPath": str(trashed)}
+
+
 def undo_last_edit(*, backup_dir: Path = BACKUP_DIR, force: bool = False) -> dict[str, Any]:
-    """Safely restore the most recent transactional edit (verifies containment & post-edit SHA-256)."""
+    """Safely restore the most recent edit or Trash delete (verifies containment & post-edit SHA-256)."""
     index_path = backup_dir / "history.jsonl"
     if not index_path.is_file():
         return {"ok": False, "error": "No edit history found to undo."}
@@ -239,10 +296,31 @@ def undo_last_edit(*, backup_dir: Path = BACKUP_DIR, force: bool = False) -> dic
     if target.is_symlink():
         return {"ok": False, "error": f"Refusing to undo onto symlink: {target}"}
 
+    if last.get("action") == "trash":
+        raw_trash = last.get("trashPath")
+        if not raw_trash:
+            return {"ok": False, "error": "Missing trashPath in history entry."}
+        trash_p = Path(raw_trash)
+        if trash_p.is_symlink():
+            return {"ok": False, "error": f"Refusing symlink trash path: {trash_p}"}
+        if not trash_p.exists():
+            return {"ok": False, "error": f"Deleted item is no longer in Trash: {trash_p}"}
+        if target.exists():
+            if not force:
+                return {"ok": False, "error": f"{target.name} already exists; pass --force to replace it with the deleted copy."}
+            if target.is_dir():
+                return {"ok": False, "error": f"Refusing to overwrite existing folder: {target}"}
+            target.unlink()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(trash_p), str(target))
+        _atomic_write_text(index_path, "\n".join(lines[:-1]) + ("\n" if len(lines) > 1 else ""), mode=0o600)
+        return {"ok": True, "action": "restored_from_trash", "path": str(target)}
+
     expected_after = last.get("afterSha256")
     if expected_after and target.is_file() and not force:
         try:
-            cur_sha = _sha256_text(target.read_text(encoding="utf-8"))
+            with target.open("r", encoding="utf-8", newline="") as fh:
+                cur_sha = _sha256_text(fh.read())
         except (OSError, UnicodeDecodeError) as exc:
             return {"ok": False, "error": f"Cannot verify target before undo: {exc}"}
         if cur_sha != expected_after:
@@ -265,7 +343,9 @@ def undo_last_edit(*, backup_dir: Path = BACKUP_DIR, force: bool = False) -> dic
             return {"ok": False, "error": f"Backup path escapes backup directory: {bk_res}"}
         if not bk_res.is_file():
             return {"ok": False, "error": f"Backup file missing: {bk_res}"}
-        _atomic_write_text(target, bk_res.read_text(encoding="utf-8"), mode=orig_mode if isinstance(orig_mode, int) else None)
+        with bk_res.open("r", encoding="utf-8", newline="") as fh:
+            bk_text = fh.read()
+        _atomic_write_text(target, bk_text, mode=orig_mode if isinstance(orig_mode, int) else None)
         action = "restored"
     else:
         if target.is_file():
@@ -276,8 +356,79 @@ def undo_last_edit(*, backup_dir: Path = BACKUP_DIR, force: bool = False) -> dic
     return {"ok": True, "action": action, "path": str(target)}
 
 
+def _strip_jsonc(text: str) -> str:
+    """Strip // and /* */ comments (outside strings) and trailing commas for tsconfig/jsconfig/VSCode JSONC."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+
+def _find_js_tool(name: str, root: Path) -> str | None:
+    """Locate esbuild/tsc on PATH or inside the nearest ancestor node_modules/.bin."""
+    found = shutil.which(name)
+    if found:
+        return found
+    start = root if root.is_dir() else root.parent
+    home = Path.home().resolve()
+    candidates = [name + ".cmd", name] if os.name == "nt" else [name]
+    cur = start
+    for _ in range(5):
+        bin_dir = cur / "node_modules" / ".bin"
+        if bin_dir.is_dir():
+            for cand in candidates:
+                exe = bin_dir / cand
+                if exe.is_file() and os.access(exe, os.X_OK):
+                    return str(exe)
+        if cur == home or cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
+
+
+def _clean_esbuild_error(raw: str) -> str:
+    """Keep concise esbuild syntax diagnostics without npm wrapper stack noise."""
+    text = raw.strip()
+    cut = text.find("\nnode:child_process:")
+    if cut != -1:
+        text = text[:cut].strip()
+    return text[:400]
+
+
 def check_syntax_files(root_path: str | Path, *, max_files: int = 200) -> dict[str, Any]:
-    """Read-only deterministic syntax check for Python (.py) and Node (.js/.mjs/.cjs) files."""
+    """Read-only deterministic syntax check for Python, JS/MJS/CJS, TS/TSX, JSON, TOML, and Shell files."""
     try:
         root = Path(root_path).expanduser().resolve()
     except (OSError, RuntimeError) as exc:
@@ -287,51 +438,196 @@ def check_syntax_files(root_path: str | Path, *, max_files: int = 200) -> dict[s
 
     py_files: list[Path] = []
     js_files: list[Path] = []
+    ts_files: list[Path] = []
+    json_files: list[Path] = []
+    toml_files: list[Path] = []
+    sh_files: list[Path] = []
+
+    def _classify(p: Path) -> bool:
+        suf = p.suffix.lower()
+        if suf == ".py":
+            py_files.append(p)
+        elif suf in (".js", ".mjs", ".cjs"):
+            js_files.append(p)
+        elif suf in (".ts", ".tsx", ".mts", ".cts", ".jsx"):
+            ts_files.append(p)
+        elif suf == ".json":
+            json_files.append(p)
+        elif suf == ".toml":
+            toml_files.append(p)
+        elif suf in (".sh", ".bash", ".zsh"):
+            sh_files.append(p)
+        else:
+            return False
+        return True
+
     if root.is_file():
-        if root.suffix == ".py":
-            py_files.append(root)
-        elif root.suffix in (".js", ".mjs", ".cjs"):
-            js_files.append(root)
+        _classify(root)
     else:
+        total_found = 0
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = sorted(d for d in dirnames if d not in sec.SKIP_DIRS)
             for fname in sorted(filenames):
-                if len(py_files) + len(js_files) >= max_files:
+                if total_found >= max_files:
                     break
                 p = Path(dirpath) / fname
                 if p.is_symlink():
                     continue
-                if p.suffix == ".py":
-                    py_files.append(p)
-                elif p.suffix in (".js", ".mjs", ".cjs"):
-                    js_files.append(p)
-            if len(py_files) + len(js_files) >= max_files:
+                if _classify(p):
+                    total_found += 1
+            if total_found >= max_files:
                 break
 
     errors: list[dict[str, str]] = []
+    py_checked = 0
     for pf in py_files:
         try:
             if pf.stat().st_size > sec.MAX_FILE_BYTES:
                 continue
+            py_checked += 1
             compile(pf.read_bytes(), str(pf), "exec")
         except (SyntaxError, ValueError, OSError) as exc:
             errors.append({"file": str(pf), "kind": "python-syntax", "error": str(exc)})
 
+    json_checked = 0
+    for jf_json in json_files:
+        try:
+            if jf_json.stat().st_size > sec.MAX_FILE_BYTES:
+                continue
+            json_checked += 1
+            raw_json = jf_json.read_text(encoding="utf-8")
+            name_low = jf_json.name.lower()
+            is_jsonc = (
+                name_low in ("tsconfig.json", "jsconfig.json")
+                or name_low.startswith("tsconfig.")
+                or jf_json.parent.name == ".vscode"
+            )
+            json.loads(_strip_jsonc(raw_json) if is_jsonc else raw_json)
+        except (ValueError, OSError) as exc:
+            errors.append({"file": str(jf_json), "kind": "json-syntax", "error": str(exc)})
+
+    toml_checked = 0
+    if toml_files:
+        try:
+            import tomllib  # Python 3.11+
+            for tf in toml_files:
+                try:
+                    if tf.stat().st_size > sec.MAX_FILE_BYTES:
+                        continue
+                    toml_checked += 1
+                    tomllib.loads(tf.read_text(encoding="utf-8"))
+                except (ValueError, OSError) as exc:
+                    errors.append({"file": str(tf), "kind": "toml-syntax", "error": str(exc)})
+        except ImportError:
+            pass
+
+    sh_checked = 0
+    bash_bin = shutil.which("bash") or shutil.which("sh")
+    if bash_bin and os.name != "nt":
+        zsh_bin = shutil.which("zsh")
+        sh_bin = shutil.which("sh") or bash_bin
+        for sf in sh_files:
+            try:
+                if sf.stat().st_size > sec.MAX_FILE_BYTES:
+                    continue
+                first_line = sf.read_text(encoding="utf-8", errors="replace").splitlines()[:1]
+                shebang = first_line[0].lower() if first_line and first_line[0].startswith("#!") else ""
+                if (sf.suffix.lower() == ".zsh" or "zsh" in shebang) and zsh_bin:
+                    checker = zsh_bin
+                elif shebang.endswith("/sh") or " sh" in shebang:
+                    checker = sh_bin
+                else:
+                    checker = bash_bin
+                proc = subprocess.run([checker, "-n", str(sf)], capture_output=True, text=True, timeout=10)
+                sh_checked += 1
+                if proc.returncode != 0:
+                    errors.append({"file": str(sf), "kind": "shell-syntax", "error": (proc.stderr or proc.stdout).strip()[:400]})
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                errors.append({"file": str(sf), "kind": "shell-syntax", "error": str(exc)})
+
+    js_checked = 0
     node_bin = shutil.which("node")
     if node_bin:
         for jf in js_files:
             try:
+                if jf.stat().st_size > sec.MAX_FILE_BYTES:
+                    continue
+                js_checked += 1
                 proc = subprocess.run([node_bin, "--check", str(jf)], capture_output=True, text=True, timeout=15)
                 if proc.returncode != 0:
-                    errors.append({"file": str(jf), "kind": "js-syntax", "error": (proc.stderr or proc.stdout).strip()[:400]})
+                    err_txt = (proc.stderr or proc.stdout).strip()
+                    if jf.suffix.lower() == ".js" and (
+                        "To load an ES module" in err_txt
+                        or "Cannot use import statement outside a module" in err_txt
+                        or "Unexpected token 'export'" in err_txt
+                    ):
+                        esm_proc = subprocess.run(
+                            [node_bin, "--input-type=module", "--check"],
+                            input=jf.read_text(encoding="utf-8", errors="replace"),
+                            capture_output=True,
+                            text=True,
+                            timeout=15,
+                        )
+                        if esm_proc.returncode == 0:
+                            continue
+                        err_txt = (esm_proc.stderr or esm_proc.stdout).strip() or err_txt
+                    errors.append({"file": str(jf), "kind": "js-syntax", "error": err_txt[:400]})
             except (subprocess.TimeoutExpired, OSError) as exc:
                 errors.append({"file": str(jf), "kind": "js-syntax", "error": str(exc)})
 
+    ts_checked = 0
+    if ts_files:
+        esbuild_bin = _find_js_tool("esbuild", root)
+        tsc_bin = None if esbuild_bin else _find_js_tool("tsc", root)
+        if esbuild_bin:
+            for tsf in ts_files:
+                try:
+                    if tsf.stat().st_size > sec.MAX_FILE_BYTES:
+                        continue
+                    suf = tsf.suffix.lower()
+                    loader = "tsx" if suf == ".tsx" else ("jsx" if suf == ".jsx" else "ts")
+                    proc = subprocess.run(
+                        [esbuild_bin, f"--loader={loader}", f"--sourcefile={tsf.name}"],
+                        input=tsf.read_bytes(),
+                        capture_output=True,
+                        timeout=15,
+                    )
+                    ts_checked += 1
+                    if proc.returncode != 0:
+                        raw_err = (proc.stderr or proc.stdout).decode("utf-8", errors="replace")
+                        errors.append({"file": str(tsf), "kind": "ts-syntax", "error": _clean_esbuild_error(raw_err)})
+                except (subprocess.TimeoutExpired, OSError) as exc:
+                    errors.append({"file": str(tsf), "kind": "ts-syntax", "error": str(exc)})
+        elif tsc_bin:
+            only_ts = [p for p in ts_files if p.suffix.lower() in (".ts", ".tsx", ".mts", ".cts")]
+            for tsf in only_ts:
+                try:
+                    if tsf.stat().st_size > sec.MAX_FILE_BYTES:
+                        continue
+                    proc = subprocess.run(
+                        [tsc_bin, "--noEmit", "--pretty", "false", "--skipLibCheck", "--jsx", "preserve", str(tsf)],
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+                    ts_checked += 1
+                    if proc.returncode != 0:
+                        out_txt = (proc.stdout or "") + "\n" + (proc.stderr or "")
+                        syn_lines = [ln.strip() for ln in out_txt.splitlines() if re.search(r"error TS1\d{3}:", ln)]
+                        if syn_lines:
+                            errors.append({"file": str(tsf), "kind": "ts-syntax", "error": "\n".join(syn_lines[:3])[:400]})
+                except (subprocess.TimeoutExpired, OSError) as exc:
+                    errors.append({"file": str(tsf), "kind": "ts-syntax", "error": str(exc)})
+
     return {
         "ok": len(errors) == 0,
-        "checked": len(py_files) + (len(js_files) if node_bin else 0),
-        "pythonChecked": len(py_files),
-        "jsChecked": len(js_files) if node_bin else 0,
+        "checked": py_checked + js_checked + ts_checked + json_checked + toml_checked + sh_checked,
+        "pythonChecked": py_checked,
+        "jsChecked": js_checked,
+        "tsChecked": ts_checked,
+        "jsonChecked": json_checked,
+        "tomlChecked": toml_checked,
+        "shellChecked": sh_checked,
         "errors": errors,
     }
 

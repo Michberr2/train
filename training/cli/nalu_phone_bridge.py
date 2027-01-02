@@ -202,7 +202,7 @@ def execute_owner_message(
         executed_task = "verify"
         rel = raw.split(None, 1)[1].strip() if " " in raw else "training/cli"
         target = (REPO / rel).resolve()
-        if not str(target).startswith(str(REPO.resolve())):
+        if not target.is_relative_to(REPO.resolve()):
             reply = "Blocked: verify target must stay inside your train workspace."
         else:
             rep = code_eng.verify_workspace(target)
@@ -219,7 +219,7 @@ def execute_owner_message(
         executed_task = "sec_audit"
         rest = re.sub(r"^(?:sec-audit|security audit)\s*", "", raw, flags=re.I).strip() or "training/cli"
         target = (REPO / rest).resolve()
-        if not str(target).startswith(str(REPO.resolve())):
+        if not target.is_relative_to(REPO.resolve()):
             reply = "Blocked: defensive audit target must stay inside your train workspace."
         else:
             rep = sec_audit.scan_path(target)
@@ -234,7 +234,7 @@ def execute_owner_message(
         executed_task = "review"
         rel = raw.split(None, 1)[1].strip() if " " in raw else "training/cli"
         target = (REPO / rel).resolve()
-        if not str(target).startswith(str(REPO.resolve())):
+        if not target.is_relative_to(REPO.resolve()):
             reply = "Blocked: review target must stay inside your train workspace."
         else:
             rep = code_eng.multi_angle_static_review(target)

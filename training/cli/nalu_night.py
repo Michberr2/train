@@ -57,14 +57,30 @@ def jobs() -> list[tuple[int, dict[str, Any]]]:
     return [(i, job) for i, job in ((i, parse(ln)) for i, ln in enumerate(lines)) if job and job["task"]]
 
 
+def _write_private(path: Path, text: str, *, append: bool = False) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        os.write(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 def add(task: str, folder: str = "", may_change: bool = False) -> str:
     task = " ".join(task.split())
     if not task:
         return "Give the job in words."
-    QUEUE.parent.mkdir(parents=True, exist_ok=True)
     head = "" if QUEUE.exists() else "# Jobs for Nalu to work through while you are away. `nalu night` runs them.\n# A leading ! lets a job change files and run commands in its folder without asking.\n\n"
-    with QUEUE.open("a", encoding="utf-8") as out:
-        out.write(head + f"- [ ] {'! ' if may_change else ''}{task}" + (f" @ {folder}" if folder else "") + "\n")
+    _write_private(QUEUE, head + f"- [ ] {'! ' if may_change else ''}{task}" + (f" @ {folder}" if folder else "") + "\n", append=True)
     return f"Added. {sum(1 for _, j in jobs() if j['mark'] == ' ')} waiting in {QUEUE}."
 
 
@@ -78,7 +94,7 @@ def _mark(index: int, mark: str) -> None:
         found = _LINE.match(lines[index].rstrip("\n"))
         if found:
             lines[index] = f"{found.group(1)}[{mark}] {found.group(3)}\n"
-            QUEUE.write_text("".join(lines), encoding="utf-8")
+            _write_private(QUEUE, "".join(lines), append=False)
 
 
 def _slug(text: str) -> str:
@@ -87,10 +103,23 @@ def _slug(text: str) -> str:
 
 def run_one(job: dict[str, Any], cli: list[str], seconds: int = JOB_SECONDS) -> dict[str, Any]:
     """Runs one job through Nalu itself and says how it went."""
-    folder = Path(os.path.expanduser(job["folder"])) if job["folder"] else Path.home()
+    raw_folder = str(job.get("folder") or "").strip()
+    folder = Path(os.path.expanduser(raw_folder)).resolve() if raw_folder else Path.home().resolve()
     if not folder.is_dir():
         return {"ok": False, "state": "no folder", "reply": f"The folder {folder} does not exist.", "seconds": 0, "changed": []}
-    cmd = [*cli, "-p", job["task"], "--output-format", "json", "--cwd", str(folder)] + (["--yes"] if job["may_change"] else [])
+    if job.get("may_change"):
+        if not raw_folder or folder == Path.home().resolve():
+            return {"ok": False, "state": "refused", "reply": "Refused unattended --yes job without an explicit project folder (home directory ~ is not allowed).", "seconds": 0, "changed": []}
+        try:
+            import nalu_workspace_agent as ws_agent
+            safe, why = ws_agent.is_safe_target_path(folder)
+            if not safe:
+                return {"ok": False, "state": "refused", "reply": f"Refused unattended --yes job in unsafe folder {folder}: {why}", "seconds": 0, "changed": []}
+        except Exception:
+            pass
+    task_str = str(job.get("task") or "")
+    prompt_args = [f"--print={task_str}"] if task_str.startswith("-") else ["-p", task_str]
+    cmd = [*cli, *prompt_args, "--output-format", "json", "--cwd", str(folder)] + (["--yes"] if job.get("may_change") else [])
     began = time.monotonic()
     try:
         done = subprocess.run(cmd, capture_output=True, text=True, timeout=seconds, stdin=subprocess.DEVNULL, env={**os.environ, "NO_COLOR": "1", "NALU_UNATTENDED": "1"})
@@ -121,8 +150,17 @@ def _result(out: str) -> dict[str, Any]:
 
 def night(cli: list[str], watch: bool = False, say=print, pause: float = 60.0, limit: int = 0) -> int:
     """Works through the waiting jobs. With watch it then waits for new ones until it is stopped."""
+    REPORTS.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(REPORTS, 0o700)
+    except OSError:
+        pass
     folder = REPORTS / datetime.now().strftime("%Y-%m-%d")
-    folder.mkdir(parents=True, exist_ok=True)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(folder, 0o700)
+    except OSError:
+        pass
     rows: list[str] = []
     count = 0
     try:
@@ -139,12 +177,17 @@ def night(cli: list[str], watch: bool = False, say=print, pause: float = 60.0, l
             out = run_one(job, cli)
             _mark(index, "x" if out["ok"] else "!")
             name = f"{len(list(folder.glob('[0-9]*.md'))) + 1:02d}-{_slug(job['task'])}.md"
-            (folder / name).write_text(
+            _write_private(
+                folder / name,
                 f"# {job['task']}\n\n- Folder: {job['folder'] or '~'}\n- May change files: {'yes' if job['may_change'] else 'no (look and answer only)'}\n- Result: {out['state']} in {out['seconds']} s\n"
-                + (f"- Changed: {', '.join(out['changed'])}\n" if out["changed"] else "") + f"\n{out['reply'] or '(no answer)'}\n", encoding="utf-8")
+                + (f"- Changed: {', '.join(out['changed'])}\n" if out["changed"] else "") + f"\n{out['reply'] or '(no answer)'}\n",
+            )
             rows.append(f"- {'done' if out['ok'] else 'NOT DONE (' + out['state'] + ')'}: {job['task'][:100]} ({out['seconds']} s) -> {name}")
             say(f"     {'done' if out['ok'] else 'not done: ' + out['state']} in {out['seconds']} s")
-            (folder / "summary.md").write_text(f"# Nalu's work, {folder.name}\n\n{sum(1 for r in rows if r.startswith('- done'))} of {len(rows)} done.\n\n" + "\n".join(rows) + "\n", encoding="utf-8")
+            _write_private(
+                folder / "summary.md",
+                f"# Nalu's work, {folder.name}\n\n{sum(1 for r in rows if r.startswith('- done'))} of {len(rows)} done.\n\n" + "\n".join(rows) + "\n",
+            )
             if limit and count >= limit:
                 break
     except KeyboardInterrupt:

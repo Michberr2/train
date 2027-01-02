@@ -54,17 +54,27 @@ POLICY = (
 
 
 def read_mode(access_file: Path) -> str:
-    """The saved mode. No file means full access, which is what the owner chose."""
+    """The saved mode. No file defaults to `edits` (auto-save safe workspace edits; confirm commands/deletes)."""
     try:
         said = access_file.read_text().strip().lower()
     except OSError:
-        return "full"
-    return said if said in MODES else "full"
+        return "edits"
+    return said if said in MODES else "edits"
 
 
 def write_mode(access_file: Path, mode: str) -> None:
     access_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    access_file.write_text(mode + "\n")
+    try:
+        os.chmod(access_file.parent, 0o700)
+    except OSError:
+        pass
+    tmp = access_file.with_name(f".{access_file.name}.{os.getpid()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, (mode + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.replace(tmp, access_file)
 
 
 def next_mode(mode: str) -> str:
@@ -118,7 +128,10 @@ def _full(raw: str, root: Path | None) -> str:
     p = Path(raw).expanduser()
     if not p.is_absolute() and root is not None:
         p = root / p
-    return os.path.normpath(str(p))
+    try:
+        return str(p.resolve())
+    except OSError:
+        return os.path.normpath(str(p))
 
 
 def _path_fits(pattern: str, path: str, root: Path | None) -> bool:
@@ -245,18 +258,27 @@ def rule_for(cmd: str) -> str:
 
 _LOOK_RE = re.compile(
     r"^(?:ls|cat|head|tail|wc|pwd|which|whoami|file|stat|du|df|grep|egrep|rg|tree|uname|date|echo|printf|sort|uniq|cut|diff|cmp|basename|dirname|realpath|sw_vers|uptime"
-    r"|find(?!.*\s-(?:delete|exec|execdir|ok|fprint|fls)\b)"
+    r"|find(?!.*\s-(?:delete|exec|execdir|ok|okdir|fprint|fprintf|fprint0|fls)\b)"
     r"|git\s+(?:status|diff|log|show|blame|ls-files|rev-parse|describe|shortlog|remote(?:\s+-v)?$|branch(?:\s+(?:-a|-r|-v|-vv|--list|--show-current))*$|tag(?:\s+-l)?$|stash\s+list)"
     r"|(?:python3?|node|npm|swift|cargo|go|ruby)\s+(?:--version|-V|version)$)(?:\s|$)"
+)
+_LOOK_DANGEROUS_FLAGS_RE = re.compile(r"(?:\s--output(?:=|\s|$)|\s--ext-diff\b|^sort\b.*\s-o(?:\s|\S))")
+_LOOK_SENSITIVE_PATH_RE = re.compile(
+    r"(?:~/?\.nalu\b|/\.nalu/|\.(?:ssh|aws|gnupg|kube)\b|(^|[\s/'\"=])\.env\b|"
+    r"\b(?:cli\.json|phone_bridge_secret|local_api_key|chat_memory_line\.json|kaggle\.json)\b|"
+    r"(?:^|[\s/'\"])(?:\.netrc|\.npmrc|\.pypirc|\.docker/config\.json)\b|"
+    r"\bid_(?:rsa|ed25519|ecdsa)\b|\.(?:pem|p8|p12|key|gguf|safetensors|nalum)(?=\s|$|['\"])|"
+    r"training/\.(?:model-cache)\b|training/runs\b)",
+    re.I,
 )
 
 
 def only_looks(cmd: str) -> bool:
-    """True for a command that reads and changes nothing, which plan mode may run."""
-    if _NOT_SIMPLE_RE.search(cmd) or _REDIRECT_RE.search(cmd):
+    """True for a command that reads non-sensitive workspace data and changes nothing, which plan mode may run."""
+    if _NOT_SIMPLE_RE.search(cmd) or _REDIRECT_RE.search(cmd) or _LOOK_SENSITIVE_PATH_RE.search(cmd):
         return False
     parts = split_command(cmd)
-    return bool(parts) and all(_LOOK_RE.match(p) for p in parts)
+    return bool(parts) and all(_LOOK_RE.match(p) and not _LOOK_DANGEROUS_FLAGS_RE.search(p) for p in parts)
 
 
 # --- security tools ----------------------------------------------------------------------------------

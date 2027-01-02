@@ -45,6 +45,31 @@ _FORBIDDEN_HOME_SUBPATHS = (
     ".ssh",
     ".gnupg",
     ".aws",
+    ".kube",
+)
+
+_FORBIDDEN_HOME_FILES = (
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".docker/config.json",
+    ".kaggle/kaggle.json",
+    ".nalu/cli.json",
+    ".nalu/phone_bridge_secret",
+    ".nalu/chat_memory_line.json",
+    ".nalu/local_api_key",
+    ".nalu/chat_memory.sqlite",
+    ".nalu/mcp.json",
+    ".nalu/settings.json",
+    ".nalu/access",
+)
+
+_MODEL_WEIGHT_EXTS = frozenset({".gguf", ".safetensors", ".nalum"})
+_MODEL_DIR_PARTS = ((".nalu", "models"), ("training", ".model-cache"), ("training", "runs"))
+_REF_SECRET_RE = re.compile(
+    r"(^|/)(\.env[^/]*|[^/]*(secret|credential|token|api[-_]?key)[^/]*|id_[a-z0-9]+|[^/]+\.(pem|p8|p12|key)|"
+    r"cli\.json|chat_memory_line\.json|phone_bridge_secret|local_api_key|\.netrc|\.npmrc|\.pypirc|kaggle\.json)$",
+    re.I,
 )
 
 _WRITE_INTENT_RE = re.compile(
@@ -101,7 +126,7 @@ _PATCH_SPLIT_RE = re.compile(
 
 
 def is_safe_target_path(target: Path) -> tuple[bool, str]:
-    """Reject OS-critical system directories and sensitive credential folders."""
+    """Reject OS-critical system directories, sensitive credential paths, and trained model weights."""
     try:
         resolved = target.expanduser().resolve()
     except Exception as exc:
@@ -112,9 +137,23 @@ def is_safe_target_path(target: Path) -> tuple[bool, str]:
             return False, f"Refusing to write inside protected system path: {pref}"
     home = Path.home().resolve()
     for sub in _FORBIDDEN_HOME_SUBPATHS:
-        blocked = str(home / sub)
-        if s == blocked or s.startswith(blocked + "/"):
+        blocked = home / sub
+        if resolved == blocked or resolved.is_relative_to(blocked):
             return False, f"Refusing to write inside protected credential directory: ~/{sub}"
+    for rel_f in _FORBIDDEN_HOME_FILES:
+        blocked_f = home / rel_f
+        if resolved == blocked_f or resolved.is_relative_to(blocked_f):
+            return False, f"Refusing to write protected credential/config path: ~/{rel_f}"
+    nalu_models = home / ".nalu" / "models"
+    if resolved == nalu_models or resolved.is_relative_to(nalu_models):
+        return False, "Refusing to modify protected model weights directory: ~/.nalu/models"
+    if resolved.suffix.lower() in _MODEL_WEIGHT_EXTS:
+        return False, f"Refusing to modify protected model weight file: {resolved.name}"
+    parts = resolved.parts
+    for pair in _MODEL_DIR_PARTS:
+        for i in range(len(parts) - len(pair) + 1):
+            if parts[i : i + len(pair)] == pair:
+                return False, f"Refusing to modify protected model weights directory: {'/'.join(pair)}"
     return True, ""
 
 
@@ -144,7 +183,7 @@ def detect_target_directory(prompt: str, active_dir: Path) -> tuple[Path, bool]:
     # If the user named a file (has extension and doesn't exist as a dir), use its parent dir
     if cand.suffix and not cand.is_dir():
         cand = cand.parent
-    outside = not (cand == base or str(cand).startswith(str(base) + "/"))
+    outside = not cand.is_relative_to(base)
     return cand, outside
 
 
@@ -175,13 +214,25 @@ def read_referenced_files(prompt: str, target_dir: Path, *, max_files: int = 4, 
     seen: set[Path] = set()
     snippets: list[str] = []
     used = 0
+    base_resolved = target_dir.resolve()
     for tok in tokens:
         if len(snippets) >= max_files or used >= max_chars:
             break
-        cand = (target_dir / tok).resolve()
-        if cand in seen or not cand.is_file() or cand.is_symlink():
+        raw_cand = target_dir / tok
+        if raw_cand.is_symlink():
             continue
-        if not str(cand).startswith(str(target_dir.resolve())):
+        try:
+            cand = raw_cand.resolve()
+        except OSError:
+            continue
+        if cand in seen or not cand.is_file():
+            continue
+        if not cand.is_relative_to(base_resolved):
+            continue
+        if _REF_SECRET_RE.search(str(cand)):
+            continue
+        ok_safe, _ = is_safe_target_path(cand)
+        if not ok_safe:
             continue
         seen.add(cand)
         try:

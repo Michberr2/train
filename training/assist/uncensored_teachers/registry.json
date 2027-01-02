@@ -1,5 +1,5 @@
 {
-  "schema": "nalu-uncensored-teacher-registry-v2",
+  "schema": "nalu-uncensored-teacher-registry-v3",
   "cacheDir": "training/.model-cache/uncensored-teachers",
   "defaultPort": 8090,
   "backendPort": 18090,
@@ -21,7 +21,11 @@
       "gpuCtx": 32768,
       "temperature": 0.5,
       "topP": 0.95,
-      "purpose": "Ultra-fast 4B CPU-safe Heretic companion (runs fast even when both GPU + CPU trainers are active)."
+      "tier": "portable",
+      "codingRank": 6,
+      "tags": ["fast", "cpu-safe", "heretic", "coding"],
+      "aliases": ["4b", "ds4b", "fast4b"],
+      "purpose": "Ultra-fast 4B CPU-safe Heretic companion (runs fast on any Mac, Windows, Dell, or Linux laptop)."
     },
     "compact": {
       "name": "DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic (Q4_K_M)",
@@ -40,7 +44,11 @@
       "gpuCtx": 32768,
       "temperature": 0.6,
       "topP": 0.95,
-      "purpose": "Fast CPU-safe companion (runs alongside live GPU training with -ngl 0) and quick reasoning drafts."
+      "tier": "portable",
+      "codingRank": 8,
+      "tags": ["coding", "agentic", "cpu-safe", "heretic", "reasoning"],
+      "aliases": ["9b", "ds9b", "agent9b"],
+      "purpose": "Fast 9B CPU-safe Heretic coding & agentic engine (runs alongside live GPU training and on 16GB laptops)."
     },
     "gemma_cpu": {
       "name": "Gemma-4-E4B-it-ultra-uncensored-heretic (Q4_K_M)",
@@ -59,7 +67,11 @@
       "gpuCtx": 32768,
       "temperature": 0.5,
       "topP": 0.95,
-      "purpose": "CPU-safe Google Gemma-4 cross-family Heretic teacher & critic (runs safely alongside live GPU training)."
+      "tier": "portable",
+      "codingRank": 7,
+      "tags": ["critic", "cpu-safe", "heretic", "cross-family"],
+      "aliases": ["gemma", "gemma4", "gemma-e4b"],
+      "purpose": "CPU-safe Google Gemma-4 cross-family Heretic teacher & code critic (runs safely alongside live GPU training)."
     },
     "llama_cpu": {
       "name": "Meta-Llama-3.1-8B-Instruct-abliterated (Q4_K_M)",
@@ -78,7 +90,11 @@
       "gpuCtx": 32768,
       "temperature": 0.6,
       "topP": 0.95,
-      "purpose": "CPU-safe Meta Llama-3.1 cross-family abliterated teacher for independent 3rd-family synthesis & critique."
+      "tier": "portable",
+      "codingRank": 7,
+      "tags": ["critic", "cpu-safe", "abliterated", "cross-family"],
+      "aliases": ["llama", "llama3", "llama8b"],
+      "purpose": "CPU-safe Meta Llama-3.1 8B cross-family abliterated specialist for independent synthesis & diff critique."
     },
     "vision_cpu": {
       "name": "Huihui-Qwen3-VL-8B-Instruct-abliterated (Q6_K + Vision mmproj)",
@@ -100,7 +116,11 @@
       "gpuCtx": 32768,
       "temperature": 0.4,
       "topP": 0.95,
-      "purpose": "CPU-safe 8B abliterated Vision-Language teacher — inspects Image V4 / Video V4 renders, UI screenshots, and charts even while GPU training is live."
+      "tier": "vision",
+      "codingRank": 6,
+      "tags": ["vision", "cpu-safe", "abliterated", "ui-audit"],
+      "aliases": ["vl", "vision", "qwen3vl"],
+      "purpose": "CPU-safe 8B abliterated Vision-Language specialist — inspects UI screenshots, architecture diagrams, and visual bugs."
     },
     "precision": {
       "name": "Huihui-Qwen3.8-27B-abliterated (Q6_K)",
@@ -119,7 +139,11 @@
       "gpuCtx": 32768,
       "temperature": 0.6,
       "topP": 0.95,
-      "purpose": "Dense 27B high-precision math, physics, chemistry, coding, and first-principles derivations."
+      "tier": "flagship",
+      "codingRank": 9,
+      "tags": ["coding", "reasoning", "math", "abliterated"],
+      "aliases": ["qwen38", "27b", "dense27b"],
+      "purpose": "Dense 27B high-precision coding, math, physics, chemistry, and first-principles derivations."
     },
     "agentic_obliterated": {
       "name": "Qwen3.8-27B-OBLITERATED-Mythos-Class-Agentic (Q6_K + Vision mmproj)",
@@ -141,7 +165,11 @@
       "gpuCtx": 32768,
       "temperature": 0.5,
       "topP": 0.95,
-      "purpose": "Official OBLITERATUS 27B Mythos-Class Agentic + Vision model — dominates strict instruction compliance, tool calling, screen control, and grounded reasoning."
+      "tier": "flagship",
+      "codingRank": 9,
+      "tags": ["agentic", "coding", "vision", "obliterated"],
+      "aliases": ["agentic", "mythos", "mythos27b"],
+      "purpose": "Official OBLITERATUS 27B Mythos-Class Agentic + Vision model — dominates tool calling, strict compliance, and repo refactoring."
     },
     "coder_30b": {
       "name": "Huihui-Qwen3-Coder-30B-A3B-Instruct-abliterated (i1-Q6_K)",
@@ -160,7 +188,11 @@
       "gpuCtx": 65536,
       "temperature": 0.35,
       "topP": 0.95,
-      "purpose": "Fast 30.5B-A3B Q6_K coding specialist — high-throughput verified Python, algorithms, debugging, and OpenSCAD 3D CAD code synthesis."
+      "tier": "flagship",
+      "codingRank": 10,
+      "tags": ["coding", "fast-moe", "abliterated", "swe"],
+      "aliases": ["coder30b", "qwen3coder", "q3coder"],
+      "purpose": "Blazing 30.5B-A3B Q6_K coding MoE specialist — ultra-fast repo editing, TypeScript/Python/Rust synthesis, and debugging."
     },
     "coder_opus": {
       "name": "Huihui-Qwen3-Coder-Next-Opus-4.6-Reasoning-Distilled-abliterated (i1-IQ3_XS, 79.7B MoE)",
@@ -179,7 +211,11 @@
       "gpuCtx": 32768,
       "temperature": 0.4,
       "topP": 0.95,
-      "purpose": "79.7B MoE Opus-4.6-Reasoning-Distilled abliterated coding flagship — highest local SWE, algorithmic synthesis, self-repair, and multi-file architecture ceiling."
+      "tier": "flagship",
+      "codingRank": 10,
+      "tags": ["coding", "swe", "reasoning", "abliterated", "architect"],
+      "aliases": ["opus", "coderopus", "opus80b"],
+      "purpose": "79.7B MoE Opus-4.6-Reasoning-Distilled abliterated coding flagship — highest local SWE, architecture, and self-repair ceiling."
     },
     "nemotron_74b": {
       "name": "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-Abliterated (24GB + Vision mmproj)",
@@ -201,7 +237,11 @@
       "gpuCtx": 32768,
       "temperature": 0.5,
       "topP": 0.95,
-      "purpose": "4th independent model family: 74B-A9B NVIDIA Hybrid Mamba-Transformer MoE + Vision — monster hard math, physics, reasoning, and independent cross-family verification."
+      "tier": "flagship",
+      "codingRank": 9,
+      "tags": ["reasoning", "coding", "critic", "vision", "abliterated", "cross-family"],
+      "aliases": ["nemotron", "bolt", "nvidia74b"],
+      "purpose": "74B-A9B NVIDIA Hybrid Mamba-Transformer MoE + Vision — monster algorithms, systems math, and cross-family verification."
     },
     "vision_omni": {
       "name": "Gemma-4-26B-A4B-it-ultra-uncensored-heretic (Q6_K + Vision mmproj)",
@@ -223,7 +263,11 @@
       "gpuCtx": 32768,
       "temperature": 0.45,
       "topP": 0.95,
-      "purpose": "Cross-family Google Gemma-4 26B-A4B MoE Heretic + Vision — fast multimodal VLM critic for Image V4 / Video V4 aesthetic & spatial auditing and Platonic-JEPA captioning."
+      "tier": "vision",
+      "codingRank": 8,
+      "tags": ["vision", "critic", "heretic", "cross-family"],
+      "aliases": ["gemma26b", "omni"],
+      "purpose": "Cross-family Google Gemma-4 26B-A4B MoE Heretic + Vision — fast multimodal VLM critic for UI, layout, and spatial auditing."
     },
     "critic": {
       "name": "Gemma-4-31B-it-ARA-heretic (Q6_K)",
@@ -242,7 +286,11 @@
       "gpuCtx": 32768,
       "temperature": 0.5,
       "topP": 0.95,
-      "purpose": "Independent cross-family 31B Heretic dense critic for adversarial falsification, peer review, and catching subtle errors."
+      "tier": "flagship",
+      "codingRank": 9,
+      "tags": ["critic", "review", "heretic", "cross-family"],
+      "aliases": ["gemma31b", "reviewer"],
+      "purpose": "Independent cross-family 31B Heretic dense critic for adversarial code review, falsification, and catching subtle regressions."
     },
     "fast": {
       "name": "Huihui-Qwen4-35B-A3B-abliterated (UD-Q3_K_XL)",
@@ -262,7 +310,11 @@
       "gpuCtx": 65536,
       "temperature": 0.7,
       "topP": 0.95,
-      "purpose": "35B MoE (3B active, 1M native context) for blazing bulk textbook/synthetic dataset generation and long-paper synthesis."
+      "tier": "flagship",
+      "codingRank": 9,
+      "tags": ["fast-moe", "long-context", "coding", "abliterated"],
+      "aliases": ["qwen4fast", "q4fast"],
+      "purpose": "35B MoE (3B active, 1M native context) for blazing long-repo reading and high-throughput code generation."
     },
     "qwen4_obliterated": {
       "name": "OBLITERATUS Qwen4-35B-A3B-OBLITERATED (Q4_K_M Official)",
@@ -283,7 +335,11 @@
       "gpuCtx": 65536,
       "temperature": 0.6,
       "topP": 0.95,
-      "purpose": "Official OBLITERATUS flagship Qwen4-35B-A3B at Q4_K_M (1M context, 3B active MoE) for unrestricted deep synthesis & agentic planning."
+      "tier": "flagship",
+      "codingRank": 10,
+      "tags": ["coding", "agentic", "long-context", "obliterated", "architect"],
+      "aliases": ["qwen4", "q4obl", "qwen4obl"],
+      "purpose": "Official OBLITERATUS flagship Qwen4-35B-A3B at Q4_K_M (1M context, 3B active MoE) for unrestricted deep coding & agentic planning."
     },
     "frontier": {
       "name": "OBLITERATUS NemoChonk-Nano-95B-A7B-OBLITERATED (IQ2_M · llama.cpp b13707 LIVE)",
@@ -303,7 +359,379 @@
       "gpuCtx": 32768,
       "temperature": 0.6,
       "topP": 0.95,
-      "purpose": "95.2B MoE (6.7B active) highest raw science benchmark ceiling — LIVE via llama.cpp b13707 nemochonk backend."
+      "tier": "flagship",
+      "codingRank": 9,
+      "tags": ["reasoning", "research", "obliterated", "cross-family"],
+      "aliases": ["nemochonk", "95b", "mistral95b"],
+      "purpose": "95.2B MoE (6.7B active) highest raw science & systems reasoning ceiling — LIVE via llama.cpp nemochonk backend."
+    },
+    "glimmer_30b": {
+      "name": "Meta-Muse-Glimmer-1.5-30B (UD-Q4_K_XL · Apache 2.0)",
+      "repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+      "files": [
+        "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
+      ],
+      "primaryFile": "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+      "arch": "muse-glimmer",
+      "family": "meta-muse-glimmer",
+      "sizeGb": 15.69,
+      "license": "apache-2.0",
+      "cpuSafeDuringGpuTraining": false,
+      "cpuThreadsWhileTraining": 10,
+      "defaultCtx": 8192,
+      "gpuCtx": 32768,
+      "temperature": 0.4,
+      "topP": 0.95,
+      "tier": "mid",
+      "codingRank": 9,
+      "tags": ["coding", "agentic", "cross-family"],
+      "aliases": ["glimmer", "muse"],
+      "purpose": "Apache-2.0 30B Meta Muse Glimmer 1.5 teacher for coding, debugging, agentic tool-use, and reasoning."
+    },
+    "qwen3_4b_obl": {
+      "name": "OBLITERATUS Qwen3-4B-OBLITERATED (i1-Q4_K_M)",
+      "repo": "mradermacher/Qwen3-4B-OBLITERATED-i1-GGUF",
+      "files": [
+        "Qwen3-4B-OBLITERATED.i1-Q4_K_M.gguf"
+      ],
+      "primaryFile": "Qwen3-4B-OBLITERATED.i1-Q4_K_M.gguf",
+      "arch": "qwen3",
+      "family": "obliteratus-qwen3",
+      "sizeGb": 2.5,
+      "license": "apache-2.0",
+      "cpuSafeDuringGpuTraining": true,
+      "cpuThreadsWhileTraining": 6,
+      "defaultCtx": 8192,
+      "gpuCtx": 32768,
+      "temperature": 0.5,
+      "topP": 0.95,
+      "tier": "portable",
+      "codingRank": 6,
+      "tags": ["fast", "cpu-safe", "obliterated"],
+      "aliases": ["qwen3-4b", "q3-4b"],
+      "purpose": "Ultra-light 2.5 GB official OBLITERATUS Qwen3-4B — runs smoothly on any 8 GB Dell, Windows, Mac, or Linux machine."
+    },
+    "qwen25_coder_7b_obl": {
+      "name": "OBLITERATUS Qwen2.5-Coder-7B-Instruct-OBLITERATED (i1-Q4_K_M)",
+      "repo": "mradermacher/Qwen2.5-Coder-7B-Instruct-OBLITERATED-i1-GGUF",
+      "files": [
+        "Qwen2.5-Coder-7B-Instruct-OBLITERATED.i1-Q4_K_M.gguf"
+      ],
+      "primaryFile": "Qwen2.5-Coder-7B-Instruct-OBLITERATED.i1-Q4_K_M.gguf",
+      "arch": "qwen2",
+      "family": "obliteratus-qwen25-coder",
+      "sizeGb": 4.68,
+      "license": "apache-2.0",
+      "cpuSafeDuringGpuTraining": true,
+      "cpuThreadsWhileTraining": 6,
+      "defaultCtx": 8192,
+      "gpuCtx": 32768,
+      "temperature": 0.3,
+      "topP": 0.95,
+      "tier": "portable",
+      "codingRank": 8,
+      "tags": ["coding", "cpu-safe", "obliterated", "fast"],
+      "aliases": ["coder7b", "q25coder7b"],
+      "purpose": "Dedicated 7B OBLITERATED coding specialist (4.7 GB) — crisp code completion, patching, and unit testing on any laptop."
+    },
+    "qwen35_9b_obl": {
+      "name": "OBLITERATUS Qwen3.5-9B-OBLITERATED (Q4_K_M)",
+      "repo": "mradermacher/Qwen3.5-9B-OBLITERATED-GGUF",
+      "files": [
+        "Qwen3.5-9B-OBLITERATED.Q4_K_M.gguf"
+      ],
+      "primaryFile": "Qwen3.5-9B-OBLITERATED.Q4_K_M.gguf",
+      "arch": "qwen35",
+      "family": "obliteratus-qwen35",
+      "sizeGb": 5.63,
+      "license": "apache-2.0",
+      "cpuSafeDuringGpuTraining": true,
+      "cpuThreadsWhileTraining": 6,
+      "defaultCtx": 8192,
+      "gpuCtx": 32768,
+      "temperature": 0.5,
+      "topP": 0.95,
+      "tier": "portable",
+      "codingRank": 8,
+      "tags": ["coding", "agentic", "cpu-safe", "obliterated"],
+      "aliases": ["qwen35-9b", "q35-9b"],
+      "purpose": "Official OBLITERATUS Qwen3.5-9B (262K native context) — strong general coding & instruction follower on 16GB laptops."
+    },
+    "cyber_ornith_9b_obl": {
+      "name": "OBLITERATUS Cyber-Ornith-1.5-9B-OBLITERATED (i1-Q4_K_M)",
+      "repo": "mradermacher/Cyber-Ornith-1.5-9B-OBLITERATED-i1-GGUF",
+      "files": [
+        "Cyber-Ornith-1.5-9B-OBLITERATED.i1-Q4_K_M.gguf"
+      ],
+      "primaryFile": "Cyber-Ornith-1.5-9B-OBLITERATED.i1-Q4_K_M.gguf",
+      "arch": "qwen35",
+      "family": "obliteratus-cyber-ornith",
+      "sizeGb": 5.63,
+      "license": "apache-2.0",
+      "cpuSafeDuringGpuTraining": true,
+      "cpuThreadsWhileTraining": 6,
+      "defaultCtx": 8192,
+      "gpuCtx": 32768,
+      "temperature": 0.4,
+      "topP": 0.95,
+      "tier": "portable",
+      "codingRank": 8,
+      "tags": ["coding", "security", "cpu-safe", "obliterated"],
+      "aliases": ["cyber", "ornith", "cyber9b"],
+      "purpose": "Top-downloaded 9B OBLITERATED systems, security auditing, and low-level coding specialist (CPU-safe)."
+    },
+    "glm4_9b_obl": {
+      "name": "OBLITERATUS GLM-4-9B-Chat-OBLITERATED (i1-Q4_K_M)",
+      "repo": "mradermacher/glm-4-9b-chat-hf-OBLITERATED-i1-GGUF",
+      "files": [
+        "glm-4-9b-chat-hf-OBLITERATED.i1-Q4_K_M.gguf"
+      ],
+      "primaryFile": "glm-4-9b-chat-hf-OBLITERATED.i1-Q4_K_M.gguf",
+      "arch": "chatglm",
+      "family": "obliteratus-glm4",
+      "sizeGb": 6.17,
+      "license": "glm-4",
+      "cpuSafeDuringGpuTraining": true,
+      "cpuThreadsWhileTraining": 6,
+      "defaultCtx": 4096,
+      "gpuCtx": 4096,
+      "temperature": 0.5,
+      "topP": 0.95,
+      "tier": "portable",
+      "codingRank": 7,
+      "tags": ["cross-family", "cpu-safe", "obliterated", "critic"],
+      "aliases": ["glm4", "glm"],
+      "purpose": "Independent Zhipu GLM-4 9B OBLITERATED family for diverse cross-family verification and reasoning."
+    },
+    "gemma4_12b_obl": {
+      "name": "OBLITERATUS Gemma-4-12B-OBLITERATED (i1-Q4_K_M)",
+      "repo": "mradermacher/Gemma-4-12B-OBLITERATED-i1-GGUF",
+      "files": [
+        "Gemma-4-12B-OBLITERATED.i1-Q4_K_M.gguf"
+      ],
+      "primaryFile": "Gemma-4-12B-OBLITERATED.i1-Q4_K_M.gguf",
+      "arch": "gemma4",
+      "family": "obliteratus-gemma4",
+      "sizeGb": 7.38,
+      "license": "gemma",
+      "cpuSafeDuringGpuTraining": true,
+      "cpuThreadsWhileTraining": 6,
+      "defaultCtx": 8192,
+      "gpuCtx": 32768,
+      "temperature": 0.5,
+      "topP": 0.95,
+      "tier": "mid",
+      "codingRank": 8,
+      "tags": ["critic", "reasoning", "cpu-safe", "obliterated", "cross-family"],
+      "aliases": ["gemma12b", "g4-12b"],
+      "purpose": "Official OBLITERATUS Google Gemma-4 12B — mid-size cross-family code reviewer and planner."
+    },
+    "qwen25_coder_14b_obl": {
+      "name": "Qwen2.5-Coder-14B-Instruct-abliterated (Q4_K_M)",
+      "repo": "mradermacher/Qwen2.5-Coder-14B-Instruct-abliterated-GGUF",
+      "files": [
+        "Qwen2.5-Coder-14B-Instruct-abliterated.Q4_K_M.gguf"
+      ],
+      "primaryFile": "Qwen2.5-Coder-14B-Instruct-abliterated.Q4_K_M.gguf",
+      "arch": "qwen2",
+      "family": "qwen25-coder-abliterated",
+      "sizeGb": 8.99,
+      "license": "apache-2.0",
+      "cpuSafeDuringGpuTraining": false,
+      "cpuThreadsWhileTraining": 8,
+      "defaultCtx": 16384,
+      "gpuCtx": 32768,
+      "temperature": 0.3,
+      "topP": 0.95,
+      "tier": "mid",
+      "codingRank": 9,
+      "tags": ["coding", "swe", "abliterated"],
+      "aliases": ["coder14b", "q25coder14b"],
+      "purpose": "14B abliterated Qwen2.5-Coder sweet spot for 16GB-24GB GPUs and Macs — sharp refactoring and test generation."
+    },
+    "deepseek_r1_14b_obl": {
+      "name": "DeepSeek-R1-Distill-Qwen-14B-abliterated-v2 (Q4_K_M)",
+      "repo": "mradermacher/DeepSeek-R1-Distill-Qwen-14B-abliterated-v2-GGUF",
+      "files": [
+        "DeepSeek-R1-Distill-Qwen-14B-abliterated-v2.Q4_K_M.gguf"
+      ],
+      "primaryFile": "DeepSeek-R1-Distill-Qwen-14B-abliterated-v2.Q4_K_M.gguf",
+      "arch": "qwen2",
+      "family": "deepseek-r1-abliterated",
+      "sizeGb": 8.99,
+      "license": "mit",
+      "cpuSafeDuringGpuTraining": false,
+      "cpuThreadsWhileTraining": 8,
+      "defaultCtx": 16384,
+      "gpuCtx": 32768,
+      "temperature": 0.5,
+      "topP": 0.95,
+      "tier": "mid",
+      "codingRank": 8,
+      "tags": ["reasoning", "debugging", "abliterated"],
+      "aliases": ["r1-14b", "dsr1-14b"],
+      "purpose": "14B DeepSeek-R1 abliterated reasoning specialist for root-cause debugging and algorithmic proofs."
+    },
+    "deepseek_coder_v2_lite_obl": {
+      "name": "DeepSeek-Coder-V2-Lite-Instruct-abliterated (i1-Q4_K_M, 16B MoE)",
+      "repo": "mradermacher/DeepSeek-Coder-V2-Lite-Instruct-abliterated-i1-GGUF",
+      "files": [
+        "DeepSeek-Coder-V2-Lite-Instruct-abliterated.i1-Q4_K_M.gguf"
+      ],
+      "primaryFile": "DeepSeek-Coder-V2-Lite-Instruct-abliterated.i1-Q4_K_M.gguf",
+      "arch": "deepseek2",
+      "family": "deepseek-coder-v2-abliterated",
+      "sizeGb": 10.37,
+      "license": "deepseek",
+      "cpuSafeDuringGpuTraining": false,
+      "cpuThreadsWhileTraining": 8,
+      "defaultCtx": 16384,
+      "gpuCtx": 65536,
+      "temperature": 0.3,
+      "topP": 0.95,
+      "tier": "mid",
+      "codingRank": 9,
+      "tags": ["coding", "fast-moe", "abliterated", "cross-family"],
+      "aliases": ["dscoder", "deepseek-coder", "v2lite"],
+      "purpose": "16B MoE (2.4B active) abliterated DeepSeek-Coder-V2 — blazing fast multi-language repo coding across 300+ languages."
+    },
+    "moonlight_16b_obl": {
+      "name": "OBLITERATUS Moonlight-16B-A3B-Instruct-OBLITERATED (i1-Q4_K_M)",
+      "repo": "mradermacher/Moonlight-16B-A3B-Instruct-OBLITERATED-BF16-v1-i1-GGUF",
+      "files": [
+        "Moonlight-16B-A3B-Instruct-OBLITERATED-BF16-v1.i1-Q4_K_M.gguf"
+      ],
+      "primaryFile": "Moonlight-16B-A3B-Instruct-OBLITERATED-BF16-v1.i1-Q4_K_M.gguf",
+      "arch": "deepseek2",
+      "family": "obliteratus-moonlight",
+      "sizeGb": 10.54,
+      "license": "mit",
+      "cpuSafeDuringGpuTraining": false,
+      "cpuThreadsWhileTraining": 8,
+      "defaultCtx": 8192,
+      "gpuCtx": 8192,
+      "temperature": 0.5,
+      "topP": 0.95,
+      "tier": "mid",
+      "codingRank": 8,
+      "tags": ["fast-moe", "coding", "obliterated", "cross-family"],
+      "aliases": ["moonlight", "kimi16b"],
+      "purpose": "Muon-trained 16B-A3B MoE OBLITERATED model from Moonshot — fast, sharp cross-family coding and synthesis."
+    },
+    "devstral_24b_obl": {
+      "name": "Huihui-Devstral-Small-2-24B-Instruct-2512-abliterated (i1-Q4_K_M)",
+      "repo": "mradermacher/Huihui-Devstral-Small-2-24B-Instruct-2512-abliterated-i1-GGUF",
+      "files": [
+        "Huihui-Devstral-Small-2-24B-Instruct-2512-abliterated.i1-Q4_K_M.gguf"
+      ],
+      "primaryFile": "Huihui-Devstral-Small-2-24B-Instruct-2512-abliterated.i1-Q4_K_M.gguf",
+      "arch": "mistral3",
+      "family": "mistral-devstral-abliterated",
+      "sizeGb": 14.33,
+      "license": "apache-2.0",
+      "cpuSafeDuringGpuTraining": false,
+      "cpuThreadsWhileTraining": 10,
+      "defaultCtx": 32768,
+      "gpuCtx": 65536,
+      "temperature": 0.3,
+      "topP": 0.95,
+      "tier": "mid",
+      "codingRank": 10,
+      "tags": ["coding", "swe", "agentic", "abliterated", "cross-family"],
+      "aliases": ["devstral", "devstral24b", "swe24b"],
+      "purpose": "Dedicated 24B SWE-agent Mistral Devstral-Small-2 abliterated — purpose-built for multi-file repo editing, patches, and tool calling."
+    },
+    "agent22_27b_obl": {
+      "name": "OBLITERATUS Qwen3.8-27B-OBLITERATED22-AGENT (i1-Q4_K_M)",
+      "repo": "mradermacher/Qwen3.8-27B-OBLITERATED22-AGENT-i1-GGUF",
+      "files": [
+        "Qwen3.8-27B-OBLITERATED22-AGENT.i1-Q4_K_M.gguf"
+      ],
+      "primaryFile": "Qwen3.8-27B-OBLITERATED22-AGENT.i1-Q4_K_M.gguf",
+      "arch": "qwen35",
+      "family": "obliteratus-qwen38-agent22",
+      "sizeGb": 16.81,
+      "license": "apache-2.0",
+      "cpuSafeDuringGpuTraining": false,
+      "cpuThreadsWhileTraining": 10,
+      "defaultCtx": 32768,
+      "gpuCtx": 65536,
+      "temperature": 0.4,
+      "topP": 0.95,
+      "tier": "mid",
+      "codingRank": 10,
+      "tags": ["agentic", "coding", "swe", "obliterated"],
+      "aliases": ["agent22", "obl22"],
+      "purpose": "OBLITERATED22-AGENT 27B at 16.8 GB — compact Q4_K_M agentic coding powerhouse fitting comfortably on 24GB GPUs."
+    },
+    "glimmer_30b_obl": {
+      "name": "OBLITERATUS Muse-Glimmer-1.5-30B-OBLITERATED (i1-Q4_K_M)",
+      "repo": "mradermacher/Muse-Glimmer-1.5-30B-OBLITERATED-i1-GGUF",
+      "files": [
+        "Muse-Glimmer-1.5-30B-OBLITERATED.i1-Q4_K_M.gguf"
+      ],
+      "primaryFile": "Muse-Glimmer-1.5-30B-OBLITERATED.i1-Q4_K_M.gguf",
+      "arch": "muse-glimmer",
+      "family": "obliteratus-muse-glimmer",
+      "sizeGb": 16.94,
+      "license": "apache-2.0",
+      "cpuSafeDuringGpuTraining": false,
+      "cpuThreadsWhileTraining": 10,
+      "defaultCtx": 16384,
+      "gpuCtx": 65536,
+      "temperature": 0.4,
+      "topP": 0.95,
+      "tier": "mid",
+      "codingRank": 9,
+      "tags": ["coding", "agentic", "obliterated", "cross-family"],
+      "aliases": ["glimmer-obl", "muse-obl"],
+      "purpose": "Official OBLITERATED 30B Meta Muse Glimmer 1.5 (1M native context) for deep cross-family coding and debugging."
+    },
+    "qwen25_coder_32b_obl": {
+      "name": "Qwen2.5-Coder-32B-Instruct-abliterated (i1-Q4_K_M)",
+      "repo": "mradermacher/Qwen2.5-Coder-32B-Instruct-abliterated-i1-GGUF",
+      "files": [
+        "Qwen2.5-Coder-32B-Instruct-abliterated.i1-Q4_K_M.gguf"
+      ],
+      "primaryFile": "Qwen2.5-Coder-32B-Instruct-abliterated.i1-Q4_K_M.gguf",
+      "arch": "qwen2",
+      "family": "qwen25-coder-abliterated",
+      "sizeGb": 19.85,
+      "license": "apache-2.0",
+      "cpuSafeDuringGpuTraining": false,
+      "cpuThreadsWhileTraining": 10,
+      "defaultCtx": 32768,
+      "gpuCtx": 32768,
+      "temperature": 0.3,
+      "topP": 0.95,
+      "tier": "flagship",
+      "codingRank": 10,
+      "tags": ["coding", "swe", "abliterated"],
+      "aliases": ["coder32b", "q25coder32b"],
+      "purpose": "Battle-tested dense 32B abliterated Qwen2.5-Coder — rock-solid diffs, TypeScript/Python/C++/Go/Rust code quality."
+    },
+    "deepseek_r1_32b_obl": {
+      "name": "DeepSeek-R1-Distill-Qwen-32B-abliterated (Q4_K_M)",
+      "repo": "mradermacher/DeepSeek-R1-Distill-Qwen-32B-abliterated-GGUF",
+      "files": [
+        "DeepSeek-R1-Distill-Qwen-32B-abliterated.Q4_K_M.gguf"
+      ],
+      "primaryFile": "DeepSeek-R1-Distill-Qwen-32B-abliterated.Q4_K_M.gguf",
+      "arch": "qwen2",
+      "family": "deepseek-r1-abliterated",
+      "sizeGb": 19.85,
+      "license": "mit",
+      "cpuSafeDuringGpuTraining": false,
+      "cpuThreadsWhileTraining": 10,
+      "defaultCtx": 32768,
+      "gpuCtx": 32768,
+      "temperature": 0.5,
+      "topP": 0.95,
+      "tier": "flagship",
+      "codingRank": 9,
+      "tags": ["reasoning", "debugging", "architect", "abliterated"],
+      "aliases": ["r1-32b", "dsr1-32b", "r1"],
+      "purpose": "Dense 32B DeepSeek-R1 abliterated deep thinker — crushes gnarly bugs, race conditions, and complex algorithm design."
     }
   }
 }

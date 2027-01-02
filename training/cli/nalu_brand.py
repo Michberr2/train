@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """The Nalu look for the terminal: the n4lu.com logo, the thinking orb, and the colours.
 
-The logo comes from nalu_logo_art.py, baked from the site's own drawing and always flat. Every cell is drawn with
-the quarter block that fits it best. When the terminal tells us its background colour the edges are blended into
-it, so curves look smooth; when it does not, the same shapes are drawn hard-edged. Nothing here needs a package.
+The logo comes from nalu_logo_art.py, baked from the site's own drawing and rendered as crisp flat-ink
+quarter blocks (zero background halos or grey edge smudges). Optional soft edge blending is opt-in via soft=True.
+Nothing here needs a package.
 """
 from __future__ import annotations
 
@@ -149,10 +149,16 @@ def _fitted(grid: "tuple[str, ...]") -> "list[list[tuple[int, float, float, int]
 _cache: "dict[int, list[list[tuple[int, float, float, int]]]]" = {}
 
 
-def cells(grid: "tuple[str, ...]", ink: "RGB | None" = None, shine: "float | None" = None) -> "list[list[Cell]]":
-    """Turns a baked drawing into cells, in one flat colour as the logo always is. shine is where a band of moonlight crosses it, 0 left to 1 right."""
+def cells(
+    grid: "tuple[str, ...]",
+    ink: "RGB | None" = None,
+    shine: "float | None" = None,
+    *,
+    soft: bool = False,
+) -> "list[list[Cell]]":
+    """Turn a baked drawing into crisp quarter-block cells in pure flat ink (opt-in soft blending via soft=True)."""
     fitted = _cache.setdefault(id(grid), _fitted(grid))
-    back = ground()[0] if _true_colour() else None
+    back = ground()[0] if (soft and _true_colour()) else None
     flat, glint = ink or colour("ink"), colour("ice")
     out: "list[list[Cell]]" = []
     for y, row in enumerate(fitted):
@@ -282,12 +288,16 @@ def arrive(grid: "tuple[str, ...]", indent: int = 2) -> None:
         fd = sys.stdin.fileno()
         saved = termios.tcgetattr(fd)
         tty.setcbreak(fd, termios.TCSADRAIN)
+        # Clear ECHO so a keypress skipping the intro does not print stray characters on the banner.
+        cfg = termios.tcgetattr(fd)
+        cfg[3] &= ~termios.ECHO
+        termios.tcsetattr(fd, termios.TCSADRAIN, cfg)
     except Exception:
         saved = None
 
     def show(frame: "list[list[Cell]]") -> None:
         # The 2026 marks ask the terminal to swap the whole frame in at once.
-        out.write("\033[?2026h" + "".join(f"\r\033[2K{pad}{paint(row)}\n" for row in frame) + f"\033[{rows}A\033[?2026l")
+        out.write("\033[?2026h\033[0m" + "".join(f"\r\033[2K{pad}{paint(row)}\033[0m\n" for row in frame) + f"\033[{rows}A\033[?2026l")
         out.flush()
 
     try:
@@ -315,8 +325,12 @@ def arrive(grid: "tuple[str, ...]", indent: int = 2) -> None:
                 show(cells(grid, shine=-0.15 + 1.6 * (t - spin - fly) / gleam))
             time.sleep(max(0.0, 1 / 30 - (time.monotonic() - start - t)))
     finally:
-        show(final)
-        out.write(f"\033[{rows}B\r\033[?25h")
+        # Snap cleanly to crisp solid-ink logo with full SGR reset and line-clear so zero orb dots remain.
+        out.write(
+            "\033[?2026h\033[0m"
+            + "".join(f"\r\033[2K{pad}{paint(row)}\033[0m\n" for row in final)
+            + "\033[J\r\033[?25h\033[?2026l"
+        )
         out.flush()
         if saved is not None:
             termios.tcsetattr(fd, termios.TCSADRAIN, saved)

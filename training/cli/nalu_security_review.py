@@ -93,10 +93,17 @@ def changed_lines(root: Path, base: str = "") -> tuple[Path | None, dict[str, li
     top = _git(root, "rev-parse", "--show-toplevel").strip()
     if not top:
         return None, {}
-    top_dir = Path(top)
+    top_dir = Path(top).resolve()
     found: dict[str, list[int]] = {}
     has_head = bool(_git(top_dir, "rev-parse", "--verify", "HEAD").strip())
-    diff = _git(top_dir, "diff", "--no-color", "--unified=0", "--no-ext-diff", *([base] if base else ["HEAD"] if has_head else ["--cached"]))
+    clean_base = (base or "").strip()
+    if clean_base:
+        if clean_base.startswith("-") or any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in clean_base):
+            return top_dir, {}
+        if not _git(top_dir, "rev-parse", "--verify", "--end-of-options", clean_base).strip():
+            return top_dir, {}
+    diff_args = [clean_base, "--"] if clean_base else (["HEAD", "--"] if has_head else ["--cached", "--"])
+    diff = _git(top_dir, "diff", "--no-color", "--unified=0", "--no-ext-diff", *diff_args)
     name = ""
     for ln in diff.splitlines():
         if ln.startswith("+++ "):
@@ -107,10 +114,17 @@ def changed_lines(root: Path, base: str = "") -> tuple[Path | None, dict[str, li
                 first, many = int(m.group(1)), int(m.group(2) or 1)
                 found.setdefault(name, []).extend(range(first, first + many))
     for name in _git(top_dir, "ls-files", "--others", "--exclude-standard").splitlines():
+        if not name:
+            continue
         p = top_dir / name
         try:
-            if name and p.is_file() and p.stat().st_size <= audit.MAX_FILE_BYTES:
-                found[name] = list(range(1, len(p.read_text(encoding="utf-8", errors="replace").splitlines()) + 1))
+            if p.is_symlink():
+                continue
+            rp = p.resolve()
+            if not rp.is_relative_to(top_dir):
+                continue
+            if rp.is_file() and rp.stat().st_size <= audit.MAX_FILE_BYTES:
+                found[name] = list(range(1, len(rp.read_text(encoding="utf-8", errors="replace").splitlines()) + 1))
         except OSError:
             continue
     return top_dir, {n: sorted(set(rows)) for n, rows in found.items() if rows and not SKIP_RE.search(n)}
@@ -226,7 +240,8 @@ def show(rep: dict[str, Any]) -> None:
     many = lambda n, w: f"{n} {w}{'' if n == 1 else 's'}"  # noqa: E731
     print("")
     if not rep.get("files"):
-        print(f"{ui.tone('ice', ui.BULLET)} {ui.tone('text', rep.get('note') or 'Nothing to review.')}\n")
+        safe_note = ui.sanitize_terminal_text(str(rep.get("note") or "Nothing to review."))
+        print(f"{ui.tone('ice', ui.BULLET)} {ui.tone('text', safe_note)}\n")
         return
     found = rep["findings"]
     head = f"Security review of {many(rep['files'], 'changed file')}, {many(rep.get('lines', 0), 'new line')}"
@@ -237,14 +252,17 @@ def show(rep: dict[str, Any]) -> None:
     room = max(30, min(ui.term_width() - 7, 104))
     for f in found:
         print("")
-        where = f"{f['file']}:{f['line']}"
-        print(f"  {ui.tone(colour.get(f['severity'], 'muted'), f['severity'].upper(), bold_on=True)}  {ui.tone('ink', where, bold_on=True)}  {ui.tone('muted', f['kind'])}")
+        safe_file = ui.sanitize_terminal_text(str(f.get("file") or ""))
+        safe_kind = ui.sanitize_terminal_text(str(f.get("kind") or ""))
+        where = f"{safe_file}:{f['line']}"
+        print(f"  {ui.tone(colour.get(f['severity'], 'muted'), f['severity'].upper(), bold_on=True)}  {ui.tone('ink', where, bold_on=True)}  {ui.tone('muted', safe_kind)}")
         for label, key in (("", "problem"), ("Used by: ", "how"), ("Fix: ", "fix")):
             if f.get(key):
-                for ln in ui._wrap(ui.tone("muted" if label else "text", label + f[key]), room):
+                safe_val = ui.sanitize_terminal_text(str(f[key]))
+                for ln in ui._wrap(ui.tone("muted" if label else "text", label + safe_val), room):
                     print(f"     {ln}")
     tail = [many(len(found), "finding")] + ([f"{rep['dropped']} more were raised and did not hold up when checked"] if rep.get("dropped") else [])
     print("\n  " + ui.tone("muted", " · ".join(tail)))
     if rep.get("note"):
-        print("  " + ui.tone("warn", rep["note"]))
+        print("  " + ui.tone("warn", ui.sanitize_terminal_text(str(rep["note"]))))
     print("  " + ui.tone("muted", "A review by a small model on this computer: it can miss things. It does not replace a person's review before a release.") + "\n")

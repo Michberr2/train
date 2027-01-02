@@ -16,9 +16,18 @@ import sys
 import time
 from typing import Any
 
-import mlx.core as mx
-import numpy as np
-from tokenizers import Tokenizer
+try:
+    import mlx.core as mx
+except Exception:
+    mx = None  # type: ignore[assignment]
+try:
+    import numpy as np
+except Exception:
+    np = None  # type: ignore[assignment]
+try:
+    from tokenizers import Tokenizer
+except Exception:
+    Tokenizer = None  # type: ignore[assignment]
 
 TRAINING = Path(__file__).resolve().parents[1]
 DRIVER_V2 = TRAINING / "assist" / "driver_v2"
@@ -120,6 +129,8 @@ def resolve_checkpoints() -> dict[str, dict[str, Any]]:
 
 
 def _set_device(device: str) -> str:
+    if mx is None:
+        raise RuntimeError("Apple Silicon MLX is required for local Nalu multimodal (voice/image/video/3D) synthesis on this machine.")
     dev = "gpu" if device == "gpu" else "cpu"
     mx.set_default_device(mx.gpu if dev == "gpu" else mx.cpu)
     return dev
@@ -189,7 +200,52 @@ def generate_image(
     seed: int = 42,
     device: str = "cpu",
     open_preview: bool = False,
+    engine: str = "nalu-scratch",
+    model: str | None = None,
+    tier: str = "fast_hero",
+    width: int = 1024,
+    height: int = 576,
+    anchor: bool = False,
+    uhd: bool = False,
+    stub: bool = False,
+    debug_internal: bool = False,
 ) -> dict[str, Any]:
+    if engine == "killshot" or (model and model.startswith("nalu-image-1")):
+        fastpath_dir = str(TRAINING / "media" / "fastpath")
+        if fastpath_dir not in sys.path:
+            sys.path.insert(0, fastpath_dir)
+        import image_killshot
+
+        dest = Path(out_path).expanduser().resolve() if out_path else (DEFAULT_OUT_ROOT / f"nalu-image-{_ts()}.png")
+        rec = image_killshot.run_killshot_image(
+            prompt,
+            dest,
+            tier=tier,
+            model=model,
+            seed=seed,
+            width=width,
+            height=height,
+            export_anchor=anchor,
+            upscale_4k=uhd,
+            stub=stub,
+            debug_internal=debug_internal,
+        )
+        if open_preview and shutil.which("open"):
+            subprocess.run(["open", str(dest)], check=False)
+        return {
+            "ok": True,
+            "modality": "image",
+            "engine": "Nalu Media Engine 1.0" if not debug_internal else "killshot",
+            "model": rec.get("model", "nalu-image-1-pro"),
+            "tier": tier,
+            "path": rec["output"],
+            "resolution": f"{width}x{height}",
+            "winner": rec["winner"],
+            "elapsedSec": rec["elapsed_sec"],
+            "anchorPack": rec.get("anchor_pack"),
+            "uhd4k": rec.get("uhd_4k"),
+        }
+
     import nalu_image_v2 as img2
     import nalu_image_v3 as img3
 

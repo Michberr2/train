@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -20,13 +21,27 @@ PY_BIN = str(VENV_PY) if VENV_PY.exists() else sys.executable
 DEFAULT_HUB = "http://127.0.0.1:8792"
 
 
+def _validate_http_url(url: str) -> str:
+    clean = str(url or "").strip()
+    if not clean or any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in clean):
+        raise ValueError(f"Invalid URL: {url!r}")
+    parsed = urllib.parse.urlparse(clean)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError(f"Only http:// or https:// URLs without credentials are allowed: {url!r}")
+    return clean
+
+
 def _req(url: str, *, method: str = "GET", payload: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+    try:
+        safe_url = _validate_http_url(url)
+    except ValueError as exc:
+        return 0, {"error": str(exc)}
     headers = {"Accept": "application/json"}
     data = None
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    req = urllib.request.Request(safe_url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
@@ -47,8 +62,8 @@ def main() -> int:
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_hub = sub.add_parser("hub", help="Start the local Tethered Ensemble Mesh Hub (LAN + optional HTTPS tunnel & website/app relay)")
-    p_hub.add_argument("--host", default="0.0.0.0")
+    p_hub = sub.add_parser("hub", help="Start the local Tethered Ensemble Mesh Hub (loopback by default; pass --host 0.0.0.0 for LAN)")
+    p_hub.add_argument("--host", default="127.0.0.1")
     p_hub.add_argument("--port", type=int, default=8792)
     p_hub.add_argument("--tunnel", action="store_true", help="Open encrypted cloudflared HTTPS tunnel so ANY device on cellular/remote Wi-Fi can join")
     p_hub.add_argument("--public-url", default=None, help="Optional custom HTTPS domain (e.g. https://tether.n4lu.ai)")
@@ -100,9 +115,10 @@ def main() -> int:
             cmd.extend(["--public-url", args.public_url])
         if args.relay:
             cmd.extend(["--relay", args.relay])
+        child_env = dict(os.environ)
         if args.relay_token:
-            cmd.extend(["--relay-token", args.relay_token])
-        return subprocess.call(cmd)
+            child_env["NALU_TETHER_RELAY_TOKEN"] = args.relay_token
+        return subprocess.call(cmd, env=child_env)
 
     if args.cmd == "join":
         cmd = [
@@ -113,15 +129,16 @@ def main() -> int:
         ]
         if args.hub:
             cmd.extend(["--hub", args.hub, "--code", args.code])
+        child_env = dict(os.environ)
         if args.relay:
             cmd.extend(["--relay", args.relay])
             if args.token:
-                cmd.extend(["--token", args.token])
+                child_env["NALU_ACCOUNT_TOKEN"] = args.token
         if args.name:
             cmd.extend(["--name", args.name])
         if args.oneshot:
             cmd.append("--oneshot")
-        return subprocess.call(cmd)
+        return subprocess.call(cmd, env=child_env)
 
     if args.cmd == "status":
         code, res = _req(f"{args.hub.rstrip('/')}/api/tether/status")

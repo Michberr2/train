@@ -25,11 +25,13 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import hashlib
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -39,12 +41,18 @@ import threading
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen
 
 HERE = Path(__file__).resolve().parent
-TRAINING = HERE.parents[1]
-REPO = TRAINING.parent
+_IN_REPO = (
+    len(HERE.parents) >= 2
+    and (HERE.parents[1] / "assist" / "uncensored_teachers").is_dir()
+)
+TRAINING = HERE.parents[1] if _IN_REPO else HERE
+REPO = TRAINING.parent if _IN_REPO else HERE
+_NALU_HOME = Path(os.environ.get("NALU_HOME") or (Path.home() / ".nalu"))
+RUNS_DIR = (TRAINING / "runs") if _IN_REPO else (_NALU_HOME / "runs")
 REGISTRY_PATH = HERE / "registry.json"
 CURRICULUM_PATH = HERE / "science_curriculum.json"
 TOKENIZER_PATH = TRAINING / "assist" / "tokenizers" / "nalu-bpe-16k-v1" / "tokenizer.json"
@@ -56,8 +64,15 @@ ACTIVE_GPU_PATTERNS = (
     "run_nalu_v6_3b_pipeline.py",
     "run_nalu_v7_1b_council_pipeline.py",
     "run_nalu_v8_350m_pipeline.py",
+    "run_glimmer_local_distill.py",
+    "run_nalu_v8_posttrain_pipeline.py",
     "run_nalu_v8_stage2_sft.py",
     "run_nalu_v8_stage3_opd.py",
+    "run_nalu_v8_frontier_irpo.py",
+    "run_nalu_30b_surgical_r4_frontier.py",
+    "run_nalu_v9_quarter_frontier_pipeline.py",
+    "run_project_prism_master_queue.py",
+    "mlx_lm",
     "train_pod_v2.py",
     "chat_sft_pod_v2.py",
     "absolute_zero_selfplay.py",
@@ -69,6 +84,13 @@ ACTIVE_GPU_PATTERNS = (
     "train_platonic_vision_256.py",
     "frontier_benchmark.py",
     "public_frontier_suite.py",
+)
+
+# Exempt lightweight warm local CLI inference daemons (:18099 chat 4B, :18117 agent 9B,
+# :18125 tied-model consult) so they are classified separately from active GPU trainers.
+_CONSULT_PORT_STR = str(int(os.environ.get("NALU_CONSULT_PORT", "18125")))
+WARM_CLI_SERVER_RE = re.compile(
+    rf"llama-server\b.*(?:--port(?:=|\s+)(?:18099|18117|18125|{re.escape(_CONSULT_PORT_STR)})\b)"
 )
 
 SCIENCE_SYSTEM_PROMPT = (
@@ -86,11 +108,23 @@ def utc_now() -> str:
 
 
 def load_registry() -> dict[str, Any]:
-    return json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
+    if REGISTRY_PATH.is_file():
+        return json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
+    alt = Path(__file__).resolve().parent / "obliterated_registry.json"
+    if alt.is_file():
+        return json.loads(alt.read_text(encoding="utf-8"))
+    raise FileNotFoundError(f"Obliterated model registry not found at {REGISTRY_PATH}")
 
 
 def cache_dir(reg: dict[str, Any]) -> Path:
-    return (REPO / reg["cacheDir"]).resolve()
+    override = os.environ.get("NALU_MODELS_DIR", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    repo_cache = (REPO / reg["cacheDir"]).resolve()
+    if repo_cache.is_dir() or (REPO / "training" / "assist" / "uncensored_teachers" / "registry.json").is_file():
+        return repo_cache
+    home_base = Path(os.environ.get("NALU_HOME") or (Path.home() / ".nalu"))
+    return (home_base / "models" / "obliterated").resolve()
 
 
 def role_dir(reg: dict[str, Any], role: str) -> Path:
@@ -114,15 +148,38 @@ def is_role_downloaded(reg: dict[str, Any], role: str) -> bool:
 
 
 def find_llama_server() -> str | None:
+    is_win = os.name == "nt"
+    exe_names = ("llama-server.exe", "llama-server") if is_win else ("llama-server",)
     head_root = TRAINING / ".llama-cpp-head"
-    head_cands = sorted(head_root.glob("*/llama-server"), reverse=True) if head_root.is_dir() else []
-    for cand in (
+    nalu_home = Path(os.environ.get("NALU_HOME") or (Path.home() / ".nalu"))
+    head_cands: list[Path] = []
+    for root in (head_root, nalu_home / "llama-cpp", nalu_home / "bin"):
+        if root.is_dir():
+            for exe in exe_names:
+                head_cands.extend(sorted(root.glob(f"*/{exe}"), reverse=True))
+                head_cands.append(root / exe)
+    env_bin = os.environ.get("NALU_LLAMA_SERVER", "").strip()
+    extra_cands: list[str | None] = [
+        env_bin or None,
         *(str(p) for p in head_cands),
-        str(head_root / "llama-server"),
-        shutil.which("llama-server"),
-        "/opt/homebrew/bin/llama-server",
-        "/usr/local/bin/llama-server",
-    ):
+        *(shutil.which(exe) for exe in exe_names),
+    ]
+    if is_win:
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        extra_cands.extend([
+            str(Path(pf) / "llama.cpp" / "llama-server.exe"),
+            str(Path(local_app) / "Microsoft" / "WinGet" / "Links" / "llama-server.exe") if local_app else None,
+            str(Path.home() / "scoop" / "shims" / "llama-server.exe"),
+        ])
+    else:
+        extra_cands.extend([
+            "/opt/homebrew/bin/llama-server",
+            "/usr/local/bin/llama-server",
+            "/usr/bin/llama-server",
+            str(Path.home() / ".local" / "bin" / "llama-server"),
+        ])
+    for cand in extra_cands:
         if cand and Path(cand).is_file():
             return cand
     return None
@@ -136,21 +193,26 @@ def llama_supported_arches() -> set[str]:
     if not srv:
         return set()
     real = Path(srv).resolve()
-    lib_dirs = [real.parent, real.parent.parent / "lib"]
+    lib_dirs = [real.parent, real.parent.parent / "lib", real.parent.parent / "bin"]
     known = (
-        "llama", "mistral", "qwen35", "qwen35moe", "qwen3moe", "qwen3next", "qwen3vl",
-        "qwen4", "qwen4exp", "gemma4", "mistral4", "nemotron_h", "nemotron_h_moe",
-        "nemochonk", "deepseek2", "deepseek41", "glm5",
+        "llama", "mistral", "mistral3", "mistral4", "qwen2", "qwen2moe", "qwen3",
+        "qwen35", "qwen35moe", "qwen3moe", "qwen3next", "qwen3vl",
+        "qwen4", "qwen4exp", "gemma3", "gemma4", "nemotron_h", "nemotron_h_moe",
+        "nemochonk", "deepseek2", "deepseek41", "glm4", "glm5", "chatglm",
+        "muse-glimmer", "muse-spark",
     )
+    lib_globs = ("libllama*.dylib", "libllama*.so*", "llama*.dll")
     # Reading the libraries takes seconds and callers ask on every message, so remember the answer per build.
     try:
-        libs = sorted({p for d in lib_dirs if d.is_dir() for p in d.glob("libllama*.dylib")})
-        build = json.dumps([[str(p), p.stat().st_mtime_ns, p.stat().st_size] for p in libs] + [known])
+        libs = sorted({p for d in lib_dirs if d.is_dir() for g in lib_globs for p in d.glob(g)})
+        if not libs and real.is_file():
+            libs = [real]
+        build = json.dumps([[str(p), p.stat().st_mtime_ns, p.stat().st_size] for p in libs] + [list(known)])
     except OSError:
         build = ""
     if build and _ARCHES_SEEN.get("build") == build:
         return set(_ARCHES_SEEN["arches"])
-    note = Path.home() / ".nalu" / "llama_arches.json"
+    note = Path(os.environ.get("NALU_HOME") or (Path.home() / ".nalu")) / "llama_arches.json"
     try:
         kept = json.loads(note.read_text(encoding="utf-8"))
         if build and kept["build"] == build and kept["arches"]:
@@ -159,20 +221,21 @@ def llama_supported_arches() -> set[str]:
     except (OSError, ValueError, KeyError, TypeError):
         pass
     arches: set[str] = set()
-    for lib_dir in lib_dirs:
-        if not lib_dir.is_dir():
-            continue
-        for dylib in lib_dir.glob("libllama*.dylib"):
-            try:
-                blob = dylib.read_bytes()
-                for k in known:
-                    if (b"\x00" + k.encode("ascii") + b"\x00") in blob:
-                        arches.add(k)
-            except Exception:
-                pass
+    scan_files = [p for d in lib_dirs if d.is_dir() for g in lib_globs for p in d.glob(g)]
+    if not scan_files and real.is_file():
+        scan_files = [real]
+    for bin_file in scan_files:
+        try:
+            blob = bin_file.read_bytes()
+            for k in known:
+                if (b"\x00" + k.encode("ascii") + b"\x00") in blob:
+                    arches.add(k)
+        except Exception:
+            pass
     if build and arches:
         _ARCHES_SEEN.update({"build": build, "arches": sorted(arches)})
         try:
+            note.parent.mkdir(parents=True, exist_ok=True)
             part = note.with_suffix(f".{os.getpid()}.part")
             part.write_text(json.dumps(_ARCHES_SEEN), encoding="utf-8")
             part.replace(note)
@@ -181,58 +244,126 @@ def llama_supported_arches() -> set[str]:
     return arches
 
 
+def _prism_queue_is_idle_waiting() -> bool:
+    """True when run_project_prism_master_queue.py --wait-for-v8 is strictly idle-waiting (0% GPU)."""
+    st_path = TRAINING / "runs" / "project-prism-master-queue-status.json"
+    if not st_path.is_file():
+        return False
+    try:
+        st = json.loads(st_path.read_text(encoding="utf-8"))
+        return isinstance(st, dict) and st.get("state") in ("armed_waiting_for_v8", "verifying_gpu_idle") and not _gpu_exclusive_lock_held()
+    except Exception:
+        return False
+
+
 def _runs_trainer(cmd: str) -> bool:
-    """True when Python itself is running a trainer. A search or an editor that only names the file is not one."""
+    """True when Python/mlx_lm itself is running a GPU trainer (excludes CPU-only evals and searches)."""
     if not any(pat in cmd for pat in ACTIVE_GPU_PATTERNS):
         return False
-    parts = cmd.split()
-    if not os.path.basename(parts[0]).lower().startswith("python"):
+    if "--device cpu" in cmd or "--device=cpu" in cmd:
         return False
+    parts = cmd.split()
+    if not parts:
+        return False
+    if any(tok in ("--dry-run", "--help", "-h") for tok in parts[1:]):
+        return False
+    exe = os.path.basename(parts[0]).lower()
+    if exe.startswith("mlx_lm"):
+        return True
+    if not exe.startswith("python"):
+        return False
+    for idx, tok in enumerate(parts[1:], start=1):
+        if tok == "-m" and idx + 1 < len(parts) and parts[idx + 1].split(".")[0] == "mlx_lm":
+            return True
     script = next((p for p in parts[1:] if p.endswith(".py")), "")
-    return os.path.basename(script) in ACTIVE_GPU_PATTERNS
+    base = os.path.basename(script)
+    if base == "run_project_prism_master_queue.py" and "--wait-for-v8" in parts[1:] and _prism_queue_is_idle_waiting():
+        return False
+    return base in ACTIVE_GPU_PATTERNS
 
 
 def find_active_gpu_trainers(*, ignore_pid: int | None = None) -> list[dict[str, Any]]:
     me = os.getpid()
     found: list[dict[str, Any]] = []
+    if os.name == "nt":
+        return found
     try:
-        out = subprocess.check_output(["ps", "-axo", "pid,command"], text=True, stderr=subprocess.DEVNULL)
+        out = subprocess.check_output(["ps", "-ww", "-axo", "pid,ppid,command"], text=True, stderr=subprocess.DEVNULL)
     except Exception:
         return found
+    rows: list[tuple[int, int, str]] = []
+    ppid_map: dict[int, int] = {}
     for line in out.splitlines()[1:]:
-        parts = line.strip().split(None, 1)
-        if len(parts) < 2:
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3:
             continue
-        pid_s, cmd = parts
         try:
-            pid = int(pid_s)
+            pid = int(parts[0])
+            ppid = int(parts[1])
         except ValueError:
             continue
-        if pid == me or (ignore_pid is not None and pid == ignore_pid) or "teacher_hub.py" in cmd or "grep" in cmd:
+        cmd = parts[2]
+        rows.append((pid, ppid, cmd))
+        ppid_map[pid] = ppid
+    # Exclude self and direct ancestor orchestrators so a child stage (e.g. IRPO launched by
+    # posttrain/prism queue) never self-blocks on its own parent orchestrator.
+    ignored: set[int] = {me}
+    if ignore_pid is not None:
+        ignored.add(int(ignore_pid))
+    cur = ppid_map.get(me, 0)
+    while cur > 1 and cur not in ignored:
+        ignored.add(cur)
+        cur = ppid_map.get(cur, 0)
+    for pid, _ppid, cmd in rows:
+        if pid in ignored or "teacher_hub.py" in cmd or "grep" in cmd:
             continue
         if _runs_trainer(cmd):
             found.append({"pid": pid, "cmd": cmd[:180]})
-        elif "llama-server" in cmd and "-ngl 99" in cmd:
+        elif (
+            "llama-server" in cmd
+            and not WARM_CLI_SERVER_RE.search(cmd)
+            and re.search(r"(?:--?(?:n-)?gpu-layers|-ngl)(?:=|\s+)(?:all|[1-9]\d*)\b", cmd)
+        ):
+            found.append({"pid": pid, "cmd": cmd[:180]})
+        elif (
+            "--device cpu" not in cmd
+            and "--device=cpu" not in cmd
+            and not any(tok in ("--dry-run", "--help", "-h", "selftest") for tok in cmd.split()[1:])
+            and re.search(
+                r"media/fastpath/worker\.py\b.*--host\b|"
+                r"media/fastpath/(?:wan_a14b_lightning|fastmetal_video|kandinsky_video|image_killshot|video_pipeline|talk_pipeline|image_bases|image_4k)\.py\b|"
+                r"media/nalu_rapid_image(?:_v1)?\.py\b|mflux-(?:generate|upscale|train)\b|mlxgen(?:-generate)?\b",
+                cmd,
+            )
+        ):
             found.append({"pid": pid, "cmd": cmd[:180]})
     return found
 
 
 def _gpu_exclusive_lock_held() -> bool:
-    """Return True if another exclusive GPU orchestrator holds .nalu-gpu-exclusive.lock."""
-    lock_path = TRAINING / "runs" / ".nalu-gpu-exclusive.lock"
-    if not lock_path.is_file():
+    """Return True if another exclusive GPU orchestrator holds .nalu-gpu-exclusive.lock or fastpath gpu.lock."""
+    if os.name == "nt":
         return False
     try:
         import fcntl
-        with lock_path.open("a+", encoding="utf-8") as fh:
-            try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                return False
-            except BlockingIOError:
-                return True
-    except Exception:
+    except ImportError:
         return False
+    for lock_path in (
+        TRAINING / "runs" / ".nalu-gpu-exclusive.lock",
+        TRAINING / "runs" / "nalu-fastpath-v1" / "gpu.lock",
+    ):
+        if not lock_path.is_file():
+            continue
+        try:
+            with lock_path.open("a+", encoding="utf-8") as fh:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except BlockingIOError:
+                    return True
+        except Exception:
+            continue
+    return False
 
 
 def wait_for_stable_gpu_idle(consecutive_checks: int = 3, poll_sec: float = 60.0, label: str = "teacher") -> None:
@@ -321,27 +452,27 @@ def auto_pick_role(
             if usable(vr):
                 return vr, f"multimodal vision/image/video critique -> {vr}"
     if any(k in p for k in ("openscad", "3d cad", "python", "code", "implement", "debug", "refactor", "algorithm", "function ", "class ", "unit test", "self-repair")):
-        for cr in ("coder_opus", "coder_30b", "agentic_obliterated", "precision"):
+        for cr in ("coder_opus", "coder_30b", "devstral_24b_obl", "qwen25_coder_32b_obl", "agent22_27b_obl", "agentic_obliterated", "qwen25_coder_14b_obl", "deepseek_coder_v2_lite_obl", "precision", "qwen25_coder_7b_obl", "compact"):
             if usable(cr):
                 return cr, f"specialist abliterated coding/CAD synthesis -> {cr}"
     if any(k in p for k in ("json schema", "exact format", "strictly follow", "tool call", "screen control", "agentic", "step-by-step plan", "instruction")):
-        for ar in ("agentic_obliterated", "qwen4_obliterated", "precision", "coder_30b"):
+        for ar in ("agentic_obliterated", "agent22_27b_obl", "qwen4_obliterated", "devstral_24b_obl", "precision", "coder_30b", "compact"):
             if usable(ar):
                 return ar, f"OBLITERATUS Mythos-Class agentic & strict instruction compliance -> {ar}"
     if any(k in p for k in ("critique", "falsif", "peer review", "audit", "flaw", "hypothesis", "breakthrough", "compare mechanisms")):
-        for kr in ("critic", "nemotron_74b", "vision_omni"):
+        for kr in ("critic", "nemotron_74b", "vision_omni", "gemma4_12b_obl", "gemma_cpu", "llama_cpu"):
             if usable(kr):
                 return kr, f"cross-family adversarial critique / falsification -> {kr}"
     if len(prompt) > 6000 or any(k in p for k in ("bulk", "textbook", "summarize paper", "1m context", "curriculum", "generate 20", "brainstorm")):
-        for fr in ("qwen4_obliterated", "fast"):
+        for fr in ("qwen4_obliterated", "fast", "glimmer_30b_obl", "glimmer_30b"):
             if usable(fr):
                 return fr, f"long-context / high-throughput generation -> {fr}"
     if any(k in p for k in ("derive", "prove", "equation", "ode", "integral", "quantum", "eigen", "math", "solve", "calculate", "combinator", "probability")):
-        for mr in ("frontier", "nemotron_74b", "precision", "coder_opus"):
+        for mr in ("frontier", "nemotron_74b", "deepseek_r1_32b_obl", "precision", "coder_opus", "deepseek_r1_14b_obl"):
             if usable(mr):
                 return mr, f"rigorous math/physics/science derivation -> {mr}"
 
-    for pref in ("frontier", "nemotron_74b", "qwen4_obliterated", "agentic_obliterated", "precision", "coder_opus", "coder_30b", "fast", "critic", "vision_omni", "compact"):
+    for pref in ("frontier", "nemotron_74b", "qwen4_obliterated", "agentic_obliterated", "coder_opus", "coder_30b", "devstral_24b_obl", "precision", "qwen25_coder_32b_obl", "glimmer_30b_obl", "glimmer_30b", "fast", "critic", "vision_omni", "compact", "qwen25_coder_7b_obl", "micro", "qwen3_4b_obl"):
         if usable(pref):
             return pref, f"default best available downloaded teacher -> {pref}"
     raise RuntimeError(f"No usable teacher models downloaded yet (found={downloaded}). Run: nalu-teacher download compact")
@@ -411,6 +542,134 @@ def download_role(reg: dict[str, Any], role: str, *, force: bool = False) -> Non
     print(f"[done] '{role}' ready at {role_primary_path(reg, role)}", flush=True)
 
 
+_LLAMA_SEC_FLAGS_CACHE: dict[str, tuple[bool, bool, bool]] = {}
+_LOG_SECRET_RE = re.compile(
+    r"\bauthorization\s*:\s*\S+|\bbearer\s+[A-Za-z0-9._~+/=-]{10,}"
+    r"|-{5}\s*begin [a-z0-9 ]*private key|://[^:/@\s]+:[^@\s]+@"
+    r"|\b[A-Z][A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASS(?:WORD)?|PWD|CREDENTIAL|AUTH)[A-Z0-9_]*\s*=\s*\S+"
+    r"|\b(?:sk|pk|ghp|gho|github_pat|AIza|KGAT|xox[a-z]|AKIA|KEY)[-_A-Za-z0-9]{12,}",
+    re.I,
+)
+_PROXY_MAX_BODY_BYTES = 16 * 1024 * 1024
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _local_api_key_file() -> Path:
+    home = Path(os.environ.get("NALU_HOME") or (Path.home() / ".nalu"))
+    return home / "local_api_key"
+
+
+def _ensure_local_api_key(*, create: bool = True) -> tuple[Path, str]:
+    p = _local_api_key_file()
+    if p.is_file() and not p.is_symlink():
+        try:
+            os.chmod(p, 0o600)
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            tok = next((ln.strip() for ln in lines if ln.strip() and not ln.strip().startswith("#")), "")
+            if len(tok) >= 16:
+                return p, tok
+        except OSError:
+            pass
+    if not create:
+        return p, ""
+    p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(p.parent, 0o700)
+    except OSError:
+        pass
+    tok = secrets.token_urlsafe(32)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.{secrets.token_hex(3)}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, (tok + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.replace(tmp, p)
+    try:
+        os.chmod(p, 0o600)
+    except OSError:
+        pass
+    return p, tok
+
+
+def _auth_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
+    hdrs = dict(extra or {})
+    _, tok = _ensure_local_api_key(create=False)
+    if tok and "Authorization" not in hdrs:
+        hdrs["Authorization"] = f"Bearer {tok}"
+    return hdrs
+
+
+def _llama_security_flags(srv: str) -> list[str]:
+    caps = _LLAMA_SEC_FLAGS_CACHE.get(srv)
+    if caps is None:
+        if not srv or not Path(srv).is_file():
+            caps = (False, False, False)
+        else:
+            try:
+                proc = subprocess.run(
+                    [srv, "--help"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=4,
+                )
+                txt = (proc.stdout or "") + "\n" + (proc.stderr or "")
+                caps = (
+                    "--cors-origins" in txt,
+                    "--no-cors-credentials" in txt,
+                    "--api-key-file" in txt,
+                )
+            except (OSError, subprocess.SubprocessError):
+                caps = (False, False, False)
+        _LLAMA_SEC_FLAGS_CACHE[srv] = caps
+    has_cors_orig, has_no_cred, has_key_file = caps
+    flags: list[str] = []
+    if has_cors_orig:
+        flags.extend(["--cors-origins", "localhost"])
+    if has_no_cred:
+        flags.append("--no-cors-credentials")
+    if has_key_file:
+        try:
+            key_path, tok = _ensure_local_api_key(create=True)
+            if tok and key_path.is_file():
+                flags.extend(["--api-key-file", str(key_path)])
+        except OSError:
+            pass
+    return flags
+
+
+def _redact_log_text(text: str) -> str:
+    if not text:
+        return text
+    try:
+        cli_dir = str(HERE.parent.parent / "cli")
+        if cli_dir not in sys.path:
+            sys.path.insert(0, cli_dir)
+        import nalu_memory as _mem  # type: ignore[import-not-found]
+        return str(_mem.clean(text))
+    except Exception:
+        pass
+    return "\n".join(
+        "[redacted]" if _LOG_SECRET_RE.search(ln) else ln
+        for ln in text.splitlines()
+    )
+
+
+def _append_private_log(path: Path, text: str) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.write(fd, text.encode("utf-8", errors="replace"))
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 class LlamaBackendManager:
     """Manages a single live llama-server process and swaps models cleanly on demand."""
 
@@ -425,7 +684,7 @@ class LlamaBackendManager:
         self.active_device: str | None = None
         self.active_reasoning_budget: int | None = None
         self.last_used = 0.0
-        self.log_path = TRAINING / "runs" / "nalu-teacher-backend.log"
+        self.log_path = RUNS_DIR / "nalu-teacher-backend.log"
 
     def stop(self) -> None:
         if self.proc is not None:
@@ -444,14 +703,20 @@ class LlamaBackendManager:
     def ensure_role(self, role: str, *, reasoning_budget: int | None = None) -> tuple[str, str]:
         with self.lock:
             own_pid = self.proc.pid if (self.proc is not None and self.proc.poll() is None) else None
-            gpu_busy = bool(find_active_gpu_trainers(ignore_pid=own_pid))
-            use_gpu = self.force_gpu or (not gpu_busy)
+            gpu_busy = _gpu_exclusive_lock_held() or bool(find_active_gpu_trainers(ignore_pid=own_pid))
+            has_gpu = (sys.platform == "darwin") or bool(shutil.which("nvidia-smi"))
+            use_gpu = self.force_gpu or ((not gpu_busy) and has_gpu)
             target_device = "gpu" if use_gpu else "cpu"
 
             if not use_gpu and not self.reg["roles"][role].get("cpuSafeDuringGpuTraining"):
+                if gpu_busy:
+                    raise RuntimeError(
+                        f"Refusing to load '{role}' ({self.reg['roles'][role]['sizeGb']} GB) while live GPU training "
+                        "is active. Use 'compact' on CPU, wait for GPU idle, or pass --force-gpu."
+                    )
                 raise RuntimeError(
-                    f"Refusing to load '{role}' ({self.reg['roles'][role]['sizeGb']} GB) while live GPU training "
-                    "is active. Use 'compact' on CPU, wait for GPU idle, or pass --force-gpu."
+                    f"Model '{role}' ({self.reg['roles'][role]['sizeGb']} GB) requires a GPU. "
+                    "Tie a CPU-safe model like 'compact' or pass --force-gpu if a Vulkan/ROCm GPU is present."
                 )
 
             if (
@@ -505,12 +770,13 @@ class LlamaBackendManager:
             else:
                 threads = int(info.get("cpuThreadsWhileTraining", 6))
                 cmd.extend(["-ngl", "0", "-t", str(threads), "-tb", str(threads)])
+            cmd.extend(_llama_security_flags(srv))
 
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
             lf = self.log_path.open("a", encoding="utf-8")
             lf.write(f"\n=== [{utc_now()}] launching role={role} device={target_device} reasoning_budget={reasoning_budget} cmd={' '.join(cmd)} ===\n")
             lf.flush()
-            self.proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, text=True)
+            self.proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
             self.active_role = role
             self.active_device = target_device
             self.active_reasoning_budget = reasoning_budget
@@ -525,7 +791,7 @@ class LlamaBackendManager:
                         f"Inspect {self.log_path}"
                     )
                 try:
-                    with urlopen(health_url, timeout=2) as r:
+                    with urlopen(Request(health_url, headers=_auth_headers()), timeout=2) as r:
                         if r.status == 200:
                             self.last_used = time.monotonic()
                             return f"http://127.0.0.1:{self.backend_port}", target_device
@@ -585,26 +851,24 @@ class LlamaBackendManager:
         req = Request(
             f"{base_url}/v1/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers=_auth_headers({"Content-Type": "application/json"}),
             method="POST",
         )
-        # Stream EVERY prompt & response to the live OBLITERATED terminal feed so the owner can watch in real time!
-        live_log = TRAINING / "runs" / "nalu-agi-rsi-v1" / "obliterated-prompts-live.log"
-        live_jsonl = TRAINING / "runs" / "nalu-agi-rsi-v1" / "obliterated-prompts-live.jsonl"
-        prompt_preview = "\n".join(text_parts).strip()
+        # Stream redacted prompts & responses to a 0600 local log for owner inspection.
+        live_log = RUNS_DIR / "nalu-agi-rsi-v1" / "obliterated-prompts-live.log"
+        live_jsonl = RUNS_DIR / "nalu-agi-rsi-v1" / "obliterated-prompts-live.jsonl"
+        prompt_preview = _redact_log_text("\n".join(text_parts).strip())
         try:
-            live_log.parent.mkdir(parents=True, exist_ok=True)
-            with live_log.open("a", encoding="utf-8") as lf:
-                lf.write(
-                    f"\n{'='*78}\n"
-                    f"[{utc_now()}] >>> PROMPT TO OBLITERATED MODEL: {chosen_role} ({info['name']})\n"
-                    f"Device: {device} | Family: {info.get('family', info.get('arch'))} | Route: {reason}\n"
-                    f"{'-'*78}\n"
-                    f"{prompt_preview[:2400]}\n"
-                    f"{'-'*78}\n"
-                    f"[waiting for {chosen_role}@{device} response...]\n"
-                )
-                lf.flush()
+            _append_private_log(
+                live_log,
+                f"\n{'='*78}\n"
+                f"[{utc_now()}] >>> PROMPT TO OBLITERATED MODEL: {chosen_role} ({info['name']})\n"
+                f"Device: {device} | Family: {info.get('family', info.get('arch'))} | Route: {reason}\n"
+                f"{'-'*78}\n"
+                f"{prompt_preview[:2400]}\n"
+                f"{'-'*78}\n"
+                f"[waiting for {chosen_role}@{device} response...]\n",
+            )
         except Exception:
             pass
 
@@ -623,15 +887,16 @@ class LlamaBackendManager:
             ans_msg = (data.get("choices") or [{}])[0].get("message") or {}
             ans_raw = str(ans_msg.get("content") or "")
             ans_clean, inline_t = strip_thinking(ans_raw)
-            ans_thought = str(ans_msg.get("reasoning_content") or inline_t or "")
-            with live_log.open("a", encoding="utf-8") as lf:
-                lf.write(f"[{utc_now()}] <<< RESPONSE FROM {chosen_role}@{device} ({elapsed}s):\n")
-                if ans_thought:
-                    lf.write(f"<think>\n{ans_thought[:1200]}\n</think>\n")
-                lf.write(f"{ans_clean[:3200]}\n")
-                lf.flush()
-            with live_jsonl.open("a", encoding="utf-8") as jf:
-                jf.write(json.dumps({
+            ans_thought = _redact_log_text(str(ans_msg.get("reasoning_content") or inline_t or ""))
+            ans_safe = _redact_log_text(ans_clean)
+            log_block = f"[{utc_now()}] <<< RESPONSE FROM {chosen_role}@{device} ({elapsed}s):\n"
+            if ans_thought:
+                log_block += f"<think>\n{ans_thought[:1200]}\n</think>\n"
+            log_block += f"{ans_safe[:3200]}\n"
+            _append_private_log(live_log, log_block)
+            _append_private_log(
+                live_jsonl,
+                json.dumps({
                     "utc": utc_now(),
                     "role": chosen_role,
                     "model": info["name"],
@@ -639,9 +904,9 @@ class LlamaBackendManager:
                     "device": device,
                     "elapsedSec": elapsed,
                     "prompt": prompt_preview[:2400],
-                    "response": ans_clean[:3200],
-                }, ensure_ascii=True) + "\n")
-                jf.flush()
+                    "response": ans_safe[:3200],
+                }, ensure_ascii=True) + "\n",
+            )
         except Exception:
             pass
         return data
@@ -660,8 +925,46 @@ def make_proxy_handler(manager: LlamaBackendManager, reg: dict[str, Any]):
             self.end_headers()
             self.wfile.write(body)
 
+        def _origin_allowed(self) -> bool:
+            origin = (self.headers.get("Origin") or "").strip()
+            if not origin:
+                return True
+            try:
+                host = (urlparse(origin).hostname or "").strip().lower()
+            except ValueError:
+                return False
+            return host in _LOOPBACK_HOSTS
+
+        def _auth_allowed(self) -> bool:
+            _, expected = _ensure_local_api_key(create=False)
+            if not expected:
+                return True
+            raw = (self.headers.get("Authorization") or "").strip()
+            if not raw.lower().startswith("bearer "):
+                return False
+            provided = raw[7:].strip()
+            return hmac.compare_digest(provided, expected)
+
+        def _guard(self, *, require_auth: bool = True) -> bool:
+            if not self._origin_allowed():
+                self._send_json(403, {"error": "Cross-origin requests from non-loopback origins are forbidden."})
+                return False
+            if require_auth and not self._auth_allowed():
+                self._send_json(401, {"error": "Missing or invalid local bearer token."})
+                return False
+            return True
+
+        def do_OPTIONS(self) -> None:
+            if not self._origin_allowed():
+                self._send_json(403, {"error": "Cross-origin preflight rejected."})
+                return
+            self.send_response(204)
+            self.end_headers()
+
         def do_GET(self) -> None:
             if self.path in ("/health", "/v1/health"):
+                if not self._guard(require_auth=False):
+                    return
                 self._send_json(
                     200,
                     {
@@ -673,6 +976,8 @@ def make_proxy_handler(manager: LlamaBackendManager, reg: dict[str, Any]):
                 )
                 return
             if self.path == "/v1/models":
+                if not self._guard(require_auth=True):
+                    return
                 now = int(time.time())
                 models = [{"id": "auto", "object": "model", "created": now, "owned_by": "nalu-router"}]
                 for role_id, info in reg["roles"].items():
@@ -692,10 +997,19 @@ def make_proxy_handler(manager: LlamaBackendManager, reg: dict[str, Any]):
             self._send_json(404, {"error": f"Unknown endpoint {self.path}"})
 
         def do_POST(self) -> None:
+            if not self._guard(require_auth=True):
+                return
             if self.path != "/v1/chat/completions":
                 self._send_json(404, {"error": f"Unsupported POST endpoint {self.path}"})
                 return
-            length = int(self.headers.get("Content-Length", "0"))
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(400, {"error": "Invalid Content-Length header."})
+                return
+            if length < 0 or length > _PROXY_MAX_BODY_BYTES:
+                self._send_json(413 if length > _PROXY_MAX_BODY_BYTES else 400, {"error": "Request body size out of bounds."})
+                return
             raw = self.rfile.read(length)
             try:
                 body = json.loads(raw.decode("utf-8"))
@@ -823,8 +1137,14 @@ def cmd_download(args: argparse.Namespace) -> int:
     reg = load_registry()
     if args.role == "all":
         targets = list(reg["roles"].keys())
+    elif args.role == "all-cpu":
+        targets = [r for r, info in reg["roles"].items() if info.get("cpuSafeDuringGpuTraining")]
+    elif args.role == "portable":
+        targets = ["micro", "qwen25_coder_7b_obl", "compact", "gemma_cpu", "llama_cpu"]
+    elif args.role == "coding-pack":
+        targets = ["compact", "qwen25_coder_7b_obl", "devstral_24b_obl", "coder_30b", "coder_opus", "agentic_obliterated"]
     elif args.role == "obliterated-top":
-        targets = ["vision_cpu", "nemotron_74b", "agentic_obliterated", "coder_30b", "vision_omni", "coder_opus"]
+        targets = ["vision_cpu", "nemotron_74b", "agentic_obliterated", "coder_30b", "vision_omni", "coder_opus", "devstral_24b_obl"]
     else:
         targets = [r.strip() for r in args.role.split(",") if r.strip()]
     for r in targets:

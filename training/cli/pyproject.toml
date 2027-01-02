@@ -1,0 +1,137 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "nalu-cli"
+version = "3.1.0"
+description = "Nalu CLI + 31 Local Obliterated Models, Harness Picker, NaluLang v3 (Native/WASM/Contracts/AI), Local Vector/DB & Multi-Model Coding Studio (macOS, Windows, Linux)"
+readme = "INSTALL.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Nalu Technologies Inc." }]
+keywords = ["ai", "coding-agent", "cli", "local-llm", "llama-cpp", "obliterated", "multi-model", "nalulang", "wasm", "vector-store", "harness"]
+dependencies = []
+
+[project.scripts]
+nalu = "nalu_cli:main"
+nalu-obl = "nalu_obl_main:main"
+
+[tool.hatch.build.targets.wheel]
+only-include = [
+  "nalu_agent.py",
+  "nalu_agent_tools.py",
+  "nalu_brand.py",
+  "nalu_cli.py",
+  "nalu_code_engine.py",
+  "nalu_connect.py",
+  "nalu_design_marketing.py",
+  "nalu_ensemble.py",
+  "nalu_fast_backend.py",
+  "nalu_game.py",
+  "nalu_harness.py",
+  "nalu_line.py",
+  "nalu_logo.py",
+  "nalu_logo_art.py",
+  "nalu_mcp.py",
+  "nalu_media_ops.py",
+  "nalu_memory.py",
+  "nalu_night.py",
+  "nalu_obl_main.py",
+  "nalu_permissions.py",
+  "nalu_phone_bridge.py",
+  "nalu_security_audit.py",
+  "nalu_security_review.py",
+  "nalu_session.py",
+  "nalu_start.py",
+  "nalu_store.py",
+  "nalu_swarm.py",
+  "nalu_tools.py",
+  "nalu_workspace_agent.py",
+  "nalulang/__init__.py",
+  "nalulang/ast_nodes.py",
+  "nalulang/bench_native.py",
+  "nalulang/checker.py",
+  "nalulang/cli.py",
+  "nalulang/compiler.py",
+  "nalulang/deployer.py",
+  "nalulang/emit_c.py",
+  "nalulang/emit_js.py",
+  "nalulang/emit_py.py",
+  "nalulang/emit_rust.py",
+  "nalulang/emit_wasm.py",
+  "nalulang/fmt.py",
+  "nalulang/ide_support.py",
+  "nalulang/lang_builder.py",
+  "nalulang/lexer.py",
+  "nalulang/opt_pass.py",
+  "nalulang/parser.py",
+  "nalulang/test_runner.py",
+  "nalulang/tiny_engine.py",
+  "nalulang/verifier.py",
+]
+
+[tool.hatch.build.targets.wheel.force-include]
+"obliterated_registry.json" = "obliterated_registry.json"
+"nalu-obl" = "nalu-obl"
+"../assist/uncensored_teachers/teacher_hub.py" = "teacher_hub.py"
+"../assist/uncensored_teachers/registry.json" = "registry.json"
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+  "INSTALL.md",
+  "NALU_CLI_NOTE.md",
+  "pyproject.toml",
+  "obliterated_registry.json",
+  "nalu-obl",
+  "nalu_agent.py",
+  "nalu_agent_tools.py",
+  "nalu_brand.py",
+  "nalu_cli.py",
+  "nalu_code_engine.py",
+  "nalu_connect.py",
+  "nalu_design_marketing.py",
+  "nalu_ensemble.py",
+  "nalu_fast_backend.py",
+  "nalu_game.py",
+  "nalu_harness.py",
+  "nalu_line.py",
+  "nalu_logo.py",
+  "nalu_logo_art.py",
+  "nalu_mcp.py",
+  "nalu_media_ops.py",
+  "nalu_memory.py",
+  "nalu_night.py",
+  "nalu_obl_main.py",
+  "nalu_permissions.py",
+  "nalu_phone_bridge.py",
+  "nalu_security_audit.py",
+  "nalu_security_review.py",
+  "nalu_session.py",
+  "nalu_start.py",
+  "nalu_store.py",
+  "nalu_swarm.py",
+  "nalu_tools.py",
+  "nalu_workspace_agent.py",
+  "nalulang/__init__.py",
+  "nalulang/ast_nodes.py",
+  "nalulang/bench_native.py",
+  "nalulang/checker.py",
+  "nalulang/cli.py",
+  "nalulang/compiler.py",
+  "nalulang/deployer.py",
+  "nalulang/emit_c.py",
+  "nalulang/emit_js.py",
+  "nalulang/emit_py.py",
+  "nalulang/emit_rust.py",
+  "nalulang/emit_wasm.py",
+  "nalulang/fmt.py",
+  "nalulang/ide_support.py",
+  "nalulang/lang_builder.py",
+  "nalulang/lexer.py",
+  "nalulang/opt_pass.py",
+  "nalulang/parser.py",
+  "nalulang/test_runner.py",
+  "nalulang/tiny_engine.py",
+  "nalulang/verifier.py",
+]

@@ -335,6 +335,20 @@ class TestSharedServer(unittest.TestCase):
         backend._let_go(18998)
         self.assertEqual(stopped, [])
 
+    def test_warm_server_caps_prompt_cache_ram(self) -> None:
+        import nalu_fast_backend as backend
+
+        with mock.patch.dict(os.environ, {"NALU_FAST_CACHE_RAM_MB": ""}, clear=False):
+            gpu_cmd = backend._build_warm_server_cmd("/usr/bin/llama-server", "/tmp/m.gguf", port=18099, ctx=4096, role="micro", device="gpu")
+            cpu_cmd = backend._build_warm_server_cmd("/usr/bin/llama-server", "/tmp/m.gguf", port=18099, ctx=4096, role="micro", device="cpu")
+            self.assertEqual(gpu_cmd[gpu_cmd.index("--cache-ram") + 1], "256")
+            self.assertEqual(cpu_cmd[cpu_cmd.index("--cache-ram") + 1], "0")
+            self.assertIn("-ngl", cpu_cmd)
+            self.assertEqual(cpu_cmd[cpu_cmd.index("-ngl") + 1], "0")
+        with mock.patch.dict(os.environ, {"NALU_FAST_CACHE_RAM_MB": "128"}, clear=False):
+            ovr_cmd = backend._build_warm_server_cmd("/usr/bin/llama-server", "/tmp/m.gguf", port=18099, ctx=4096, role="micro", device="cpu")
+            self.assertEqual(ovr_cmd[ovr_cmd.index("--cache-ram") + 1], "128")
+
 
 class TestWriteAndDelete(Base):
     def _agent(self, steps: list, says: str = "y"):

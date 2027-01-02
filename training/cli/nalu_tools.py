@@ -73,8 +73,18 @@ def look() -> dict[str, Any]:
         found.append(one)
     state = {"at": time.time(), "tools": found}
     try:
-        FILE.parent.mkdir(parents=True, exist_ok=True)
-        FILE.write_text(json.dumps(state, indent=1), encoding="utf-8")
+        FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.chmod(FILE.parent, 0o700)
+        except OSError:
+            pass
+        tmp = FILE.with_name(f".{FILE.name}.{os.getpid()}.tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, json.dumps(state, indent=1).encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(tmp, FILE)
     except OSError:
         pass
     return state
